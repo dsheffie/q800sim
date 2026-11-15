@@ -180,6 +180,8 @@ static void exc_vector(state_t &s, int vec) {
 
 /* frame for an instruction exception */
 static void take_insn_exc(state_t &s, const insn_exc &e) {
+  if (s.exc_log) fprintf(s.exc_log, "%llu: vector %d at %08x (stacked pc %08x, sr %04x)\n",
+                         (unsigned long long)s.icnt, e.vec, e.addr ? e.addr : e.pc, e.pc, s.sr);
   uint16_t old = exc_enter(s);
   uint16_t fv = (uint16_t)((e.fmt << 12) | (e.vec * 4));
   if (e.fmt == 2 || e.fmt == 3) push32(s, e.addr);
@@ -193,11 +195,14 @@ static void take_insn_exc(state_t &s, const insn_exc &e) {
 /* format 7 access error frame (30 words); the stacked PC is the faulting
  * instruction, which RTE restarts */
 static void take_access_fault(state_t &s, const access_fault &f, uint32_t ipc) {
+  if (s.exc_log) fprintf(s.exc_log, "%llu: access fault at %08x: address %08x ssw %04x\n",
+                         (unsigned long long)s.icnt, ipc, f.addr, f.ssw);
   uint16_t old = exc_enter(s);
-  /* from the top of the frame down: PD3..PD0, WB1D/WB1A, WB2D/WB2A, WB3D/WB3A,
-   * FA, WB1S WB2S WB3S, SSW, EA, then format/vector, PC, SR */
-  for (int i = 0; i < 4; i++) push32(s, 0);      /* PD3..PD0 (MOVE16 data) */
-  push32(s, 0); push32(s, 0);                    /* WB1A, WB1D */
+  /* 60 bytes; from the top of the frame down: PD3..PD1, WB1D/PD0, WB1A,
+   * WB2D, WB2A, WB3D, WB3A, FA, WB1S, WB2S, WB3S, SSW, EA, format/vector,
+   * PC, SR */
+  for (int i = 0; i < 4; i++) push32(s, 0);      /* PD3, PD2, PD1, PD0 (= WB1D) */
+  push32(s, 0);                                  /* WB1A */
   push32(s, 0); push32(s, 0);                    /* WB2D, WB2A */
   push32(s, 0); push32(s, f.addr);               /* WB3D, WB3A */
   push32(s, f.addr);                             /* FA */
@@ -213,6 +218,7 @@ static void take_access_fault(state_t &s, const access_fault &f, uint32_t ipc) {
 static void take_interrupt(state_t &s, int level) {
   int vec = s.bus->irq_ack(level);
   if (vec < 0) vec = VEC_AUTO + level;
+  if (s.exc_log) fprintf(s.exc_log, "%llu: interrupt level %d at %08x\n", (unsigned long long)s.icnt, level, s.pc);
   uint16_t old = exc_enter(s);
   push16(s, (uint16_t)(vec * 4));
   push32(s, s.pc);
@@ -272,12 +278,11 @@ void state_t::step() {
     icnt++;
     if (tracing) take_insn_exc(*this, insn_exc{VEC_TRACE, pc, 2, c.ipc});
   } catch (access_fault &f) {
-    bus_t *b = bus;
-    FILE *t = trace;
+    FILE *t = trace, *el = exc_log;
     uint64_t n = icnt;
     *this = snap;
-    bus = b;
     trace = t;
+    exc_log = el;
     icnt = n;
     try {
       take_access_fault(*this, f, c.ipc);

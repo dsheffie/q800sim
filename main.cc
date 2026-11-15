@@ -7,6 +7,7 @@
 #include <string>
 #include <unistd.h>
 #include "q800.hh"
+#include "cpu_int.hh"
 
 static void usage() {
   fprintf(stderr,
@@ -21,12 +22,13 @@ static void usage() {
           "  --trace-from N     start the trace at instruction N\n"
           "  --ns-per-insn N    virtual time per instruction (default 40)\n"
           "  --rtc SECS         RTC seconds since 1904 (default: host time)\n"
-          "  --quiet-buserr     don't log bus errors\n");
+          "  --quiet-buserr     don't log bus errors\n"
+          "  --exc-log FILE     log every exception and interrupt\n");
   exit(1);
 }
 
 int main(int argc, char **argv) {
-  std::string kernel, initrd, append, rom, trace_path;
+  std::string kernel, initrd, append, rom, trace_path, exc_path;
   uint32_t ram_mb = 128;
   uint64_t max_insns = UINT64_MAX, trace_from = 0, ns_per_insn = 40;
   uint32_t rtc = (uint32_t)time(nullptr) + 2082844800u;   /* 1904 epoch */
@@ -45,6 +47,7 @@ int main(int argc, char **argv) {
     else if (a == "--ns-per-insn") ns_per_insn = strtoull(next().c_str(), nullptr, 0);
     else if (a == "--rtc") rtc = (uint32_t)strtoul(next().c_str(), nullptr, 0);
     else if (a == "--quiet-buserr") quiet_berr = true;
+    else if (a == "--exc-log") exc_path = next();
     else usage();
   }
   if (kernel.empty() == rom.empty()) {
@@ -64,6 +67,7 @@ int main(int argc, char **argv) {
     trace = fopen(trace_path.c_str(), "w");
     if (!trace) { perror(trace_path.c_str()); return 1; }
   }
+  if (!exc_path.empty()) cpu.exc_log = fopen(exc_path.c_str(), "w");
   cpu.reset();
 
   fcntl(0, F_SETFL, fcntl(0, F_GETFL) | O_NONBLOCK);
@@ -85,6 +89,13 @@ int main(int argc, char **argv) {
   fprintf(stderr, "\n%llu instructions%s%s\n", (unsigned long long)cpu.icnt,
           cpu.halted ? ", halted" : "", m.powered_off() ? ", powered off" : "");
   if (cpu.halted) cpu.dump(stderr);
+  if (const char *pk = getenv("Q8_PEEK")) {    /* debugging: translate a VA */
+    uint32_t va = (uint32_t)strtoul(pk, nullptr, 16), pa = 0, mmusr = 0;
+    bool ok = mmu_translate(cpu, va, false, FC_SDATA, pa, true, &mmusr);
+    uint32_t v = 0;
+    m.read(pa & ~3u, 4, v);
+    fprintf(stderr, "peek %08x -> %s pa %08x mmusr %08x word %08x\n", va, ok ? "ok" : "FAULT", pa, mmusr, v);
+  }
   if (trace) fclose(trace);
   return cpu.halted ? 2 : 0;
 }

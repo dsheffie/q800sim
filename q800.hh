@@ -19,7 +19,8 @@
  *               +0x0a000 SONIC +0x0c020 SCC   +0x0e000 DJMEMC
  *               +0x10000 ESP   +0x14000 ASC   +0x18000 IOSB  +0x1e000 SWIM
  *   0x5ffffffc  machine ID (0xa55a2bad)
- *   0xf9000000+ NuBus standard slot space (empty slots bus-error)
+ *   0xf9000000  NuBus slot 9: built-in video (VRAM, DAFB registers)
+ *   0xfa000000+ the other NuBus slots (empty: bus errors)
  * Interrupt levels come from the glue: with VIA1 port B bit 6 low (the A/UX
  * table, which Linux selects) VIA1 is level 6, VIA2 2, SONIC 3, SCC 4, ASC 5;
  * with it high VIA1 is level 1 and SONIC and ASC go through VIA2. */
@@ -44,6 +45,13 @@ public:
   uint8_t *ram;
   uint32_t ram_size;
   std::vector<uint8_t> rom;
+  /* built-in video (qemu's macfb in NuBus slot 9): VRAM at 0xf9000000, the
+   * DAFB registers at 0xf9800000; 800x600x8, rows of 0x340 bytes, the
+   * visible frame starting at VRAM offset 0xe00 */
+  static constexpr uint32_t VRAM_BASE = 0xf9000000, VRAM_SIZE = 0x400000, DAFB_BASE = 0xf9800000;
+  static constexpr uint32_t FB_OFFSET = 0xe00, FB_WIDTH = 800, FB_HEIGHT = 600, FB_STRIDE = 0x340;
+  std::vector<uint8_t> vram = std::vector<uint8_t>(VRAM_SIZE);
+  uint32_t dafb[0x400] = {0};
   bool fake_rom = false;
   escc_t scc;
   via1_t via1;

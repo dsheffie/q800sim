@@ -73,6 +73,7 @@ public:
 
   bus_t *bus = nullptr;
   FILE *trace = nullptr;       /* per-instruction trace (--trace) */
+  FILE *exc_log = nullptr;     /* one line per exception taken (--exc-log) */
 
   void reset();                /* load SSP and PC from vectors 0 and 1 */
   /* execute one instruction (or take a pending interrupt / trace exception) */

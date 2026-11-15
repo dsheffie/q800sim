@@ -76,11 +76,17 @@ bool q800_t::read(uint32_t pa, int size, uint32_t &v) {
   }
   if (pa >= IO_BASE && pa < IO_END) return io_read(pa & (IO_SLICE - 1), size, v);
   if (pa == MACHINE_ID_ADDR && size == 4) { v = MACHINE_ID; return true; }
+  if (pa >= VRAM_BASE && pa + size <= VRAM_BASE + VRAM_SIZE) { v = be(vram.data() + (pa - VRAM_BASE), size); return true; }
+  if (pa >= DAFB_BASE && pa < DAFB_BASE + 0x1000) { v = dafb[(pa - DAFB_BASE) >> 2]; return true; }
   if (trace_unmapped) fprintf(stderr, "bus error: read %d at %08x (pc %08x)\n", size, pa, cpu->pc);
   return false;
 }
 
+static uint32_t watch_pa = [] { const char *w = getenv("Q8_WATCH"); return w ? (uint32_t)strtoul(w, nullptr, 16) : 0xffffffffu; }();
+
 bool q800_t::write(uint32_t pa, int size, uint32_t v) {
+  if (watch_pa != 0xffffffffu && pa <= watch_pa && watch_pa < pa + size)
+    fprintf(stderr, "watch: write %d of %08x at %08x, pc %08x, icnt %llu\n", size, v, pa, cpu->pc, (unsigned long long)cpu->icnt);
   if (pa < 0x40000000) {
     if (pa + size <= ram_size) put_be(ram + pa, size, v);
     return true;
@@ -89,6 +95,8 @@ bool q800_t::write(uint32_t pa, int size, uint32_t v) {
     return !rom.empty() || fake_rom;      /* read-only */
   if (pa >= IO_BASE && pa < IO_END) return io_write(pa & (IO_SLICE - 1), size, v);
   if (pa == MACHINE_ID_ADDR) return true;
+  if (pa >= VRAM_BASE && pa + size <= VRAM_BASE + VRAM_SIZE) { put_be(vram.data() + (pa - VRAM_BASE), size, v); return true; }
+  if (pa >= DAFB_BASE && pa < DAFB_BASE + 0x1000) { dafb[(pa - DAFB_BASE) >> 2] = v; return true; }
   if (trace_unmapped) fprintf(stderr, "bus error: write %d at %08x (pc %08x)\n", size, pa, cpu->pc);
   return false;
 }
@@ -155,7 +163,8 @@ static bool load_elf(q800_t &m, const std::vector<uint8_t> &e, uint32_t &entry, 
 enum {
   BI_LAST = 0x0000, BI_MACHTYPE = 0x0001, BI_CPUTYPE = 0x0002, BI_FPUTYPE = 0x0003, BI_MMUTYPE = 0x0004,
   BI_MEMCHUNK = 0x0005, BI_RAMDISK = 0x0006, BI_COMMAND_LINE = 0x0007, BI_RNG_SEED = 0x0008,
-  BI_MAC_MODEL = 0x8000, BI_MAC_SCCBASE = 0x8006, BI_MAC_MEMSIZE = 0x8009, BI_MAC_CPUID = 0x800a,
+  BI_MAC_MODEL = 0x8000, BI_MAC_VADDR = 0x8001, BI_MAC_VDEPTH = 0x8002, BI_MAC_VROW = 0x8003,
+  BI_MAC_VDIM = 0x8004, BI_MAC_SCCBASE = 0x8006, BI_MAC_MEMSIZE = 0x8009, BI_MAC_CPUID = 0x800a,
 };
 enum { MACH_MAC = 3, CPU_68040 = 4, FPU_68040 = 4, MMU_68040 = 4, CPUB_68040 = 2, MAC_MODEL_Q800 = 35 };
 
@@ -189,6 +198,10 @@ bool q800_t::load_linux(const std::string &kernel, const std::string &initrd, co
   rec(BI_MAC_MODEL, {MAC_MODEL_Q800});
   rec(BI_MAC_MEMSIZE, {ram_size >> 20});
   rec(BI_MEMCHUNK, {0, ram_size});
+  rec(BI_MAC_VADDR, {VRAM_BASE + FB_OFFSET});
+  rec(BI_MAC_VDEPTH, {8});
+  rec(BI_MAC_VDIM, {(FB_HEIGHT << 16) | FB_WIDTH});
+  rec(BI_MAC_VROW, {FB_STRIDE});
   rec(BI_MAC_SCCBASE, {0x5000c020});
   if (!append.empty()) {
     uint32_t sz = (uint32_t)((4 + append.size() + 1 + 3) & ~3u);
