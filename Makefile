@@ -1,6 +1,6 @@
 UNAME_S = $(shell uname -s)
 
-OBJ = main.o cpu.o ops.o fpu.o disasm.o q800.o via.o escc.o
+OBJ = main.o cpu.o ops.o fpu.o disasm.o q800.o via.o escc.o esp.o scsi.o
 
 ifeq ($(UNAME_S),Darwin)
 	CXX = clang++ -I/opt/local/include

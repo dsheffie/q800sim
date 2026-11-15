@@ -5,6 +5,7 @@
 #include <ctime>
 #include <fcntl.h>
 #include <string>
+#include <vector>
 #include <unistd.h>
 #include "q800.hh"
 #include "cpu_int.hh"
@@ -23,7 +24,9 @@ static void usage() {
           "  --ns-per-insn N    virtual time per instruction (default 40)\n"
           "  --rtc SECS         RTC seconds since 1904 (default: host time)\n"
           "  --quiet-buserr     don't log bus errors\n"
-          "  --exc-log FILE     log every exception and interrupt\n");
+          "  --exc-log FILE     log every exception and interrupt\n"
+          "  --scsi-disk ID:FILE   a disk image at SCSI ID (repeatable)\n"
+          "  --scsi-cdrom ID:FILE  a CD-ROM image at SCSI ID (repeatable)\n");
   exit(1);
 }
 
@@ -33,6 +36,7 @@ int main(int argc, char **argv) {
   uint64_t max_insns = UINT64_MAX, trace_from = 0, ns_per_insn = 40;
   uint32_t rtc = (uint32_t)time(nullptr) + 2082844800u;   /* 1904 epoch */
   bool quiet_berr = false;
+  std::vector<std::pair<std::string, bool>> scsi;
   for (int i = 1; i < argc; i++) {
     std::string a = argv[i];
     auto next = [&]() -> std::string { if (i + 1 >= argc) usage(); return argv[++i]; };
@@ -48,6 +52,8 @@ int main(int argc, char **argv) {
     else if (a == "--rtc") rtc = (uint32_t)strtoul(next().c_str(), nullptr, 0);
     else if (a == "--quiet-buserr") quiet_berr = true;
     else if (a == "--exc-log") exc_path = next();
+    else if (a == "--scsi-disk") scsi.push_back({next(), false});
+    else if (a == "--scsi-cdrom") scsi.push_back({next(), true});
     else usage();
   }
   if (kernel.empty() == rom.empty()) {
@@ -62,6 +68,14 @@ int main(int argc, char **argv) {
   cpu.bus = &m;
   if (!rom.empty() && !m.load_rom(rom)) { fprintf(stderr, "can't load ROM %s\n", rom.c_str()); return 1; }
   if (!kernel.empty() && !m.load_linux(kernel, initrd, append)) return 1;
+  for (auto &d : scsi) {
+    size_t c = d.first.find(':');
+    int id = c == std::string::npos ? -1 : atoi(d.first.substr(0, c).c_str());
+    if (id < 0 || !m.attach_scsi(id, d.second, d.first.substr(c + 1))) {
+      fprintf(stderr, "can't attach SCSI %s\n", d.first.c_str());
+      return 1;
+    }
+  }
   FILE *trace = nullptr;
   if (!trace_path.empty()) {
     trace = fopen(trace_path.c_str(), "w");

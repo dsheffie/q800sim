@@ -5,6 +5,7 @@
 #include <vector>
 #include "cpu.hh"
 #include "escc.hh"
+#include "esp.hh"
 #include "via.hh"
 
 /* Macintosh Quadra 800 physical address space and devices. The map and the
@@ -54,6 +55,8 @@ public:
   uint32_t dafb[0x400] = {0};
   bool fake_rom = false;
   escc_t scc;
+  esp_t esp;
+  bool attach_scsi(int id, bool cdrom, const std::string &path);
   via1_t via1;
   via2_t via2;
   uint64_t idle = 0;            /* instructions' worth of time spent stopped */

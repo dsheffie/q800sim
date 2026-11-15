@@ -13,6 +13,16 @@ static const uint32_t MACHINE_ID_ADDR = 0x5ffffffc, MACHINE_ID = 0xa55a2bad;
 q800_t::q800_t(state_t *c, uint32_t ram_mb, uint32_t rtc_seconds)
     : cpu(c), ram_size(ram_mb << 20), via1(rtc_seconds) {
   ram = (uint8_t *)calloc(ram_size, 1);
+  esp.irq_out = [this](bool v) { via2.set_scsi_irq(v); };
+  esp.drq_out = [this](bool v) { via2.set_scsi_drq(v); };
+}
+
+bool q800_t::attach_scsi(int id, bool cdrom, const std::string &path) {
+  if (id < 0 || id > 7 || esp.scsi[id]) return false;
+  scsi_dev_t *d = new scsi_dev_t(cdrom ? scsi_dev_t::type_t::cdrom : scsi_dev_t::type_t::disk, path);
+  if (!d->ok()) { delete d; return false; }
+  esp.scsi[id] = d;
+  return true;
 }
 
 q800_t::~q800_t() { free(ram); }
@@ -30,6 +40,7 @@ void q800_t::be_put32(uint32_t pa, uint32_t v) { put_be(ram + pa, 4, v); }
 
 /* byte-wide devices: compose wider accesses from byte accesses */
 bool q800_t::io_read(uint32_t off, int size, uint32_t &v) {
+  if (off >= 0x10100 && off < 0x10200) { v = esp.pdma_read(size); return true; }   /* ESP pseudo-DMA */
   if (size > 1) {
     uint32_t r = 0, b;
     for (int i = 0; i < size; i++) {
@@ -44,12 +55,14 @@ bool q800_t::io_read(uint32_t off, int size, uint32_t &v) {
   if (off < 0x4000) { v = via2.read(off - 0x2000, now); return true; }
   if (off >= 0xc000 && off < 0xc008) { v = scc.read(off - 0xc000); return true; }
   if (off >= 0xc020 && off < 0xc028) { v = scc.read(off - 0xc020); return true; }
+  if (off >= 0x10000 && off < 0x10100) { v = esp.read((off >> 4) & 15); return true; }
   /* SONIC, ESP, ASC, SWIM, DJMEMC, IOSB: not modeled yet */
   v = 0;
   return true;
 }
 
 bool q800_t::io_write(uint32_t off, int size, uint32_t v) {
+  if (off >= 0x10100 && off < 0x10200) { esp.pdma_write(size, v); return true; }
   if (size > 1) {
     for (int i = 0; i < size; i++)
       if (!io_write(off + i, 1, (v >> (8 * (size - 1 - i))) & 0xff)) return false;
@@ -60,6 +73,7 @@ bool q800_t::io_write(uint32_t off, int size, uint32_t v) {
   if (off < 0x4000) { via2.write(off - 0x2000, (uint8_t)v, now); return true; }
   if (off >= 0xc000 && off < 0xc008) { scc.write(off - 0xc000, (uint8_t)v); return true; }
   if (off >= 0xc020 && off < 0xc028) { scc.write(off - 0xc020, (uint8_t)v); return true; }
+  if (off >= 0x10000 && off < 0x10100) { esp.write((off >> 4) & 15, (uint8_t)v); return true; }
   return true;
 }
 
