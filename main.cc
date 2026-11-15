@@ -26,12 +26,14 @@ static void usage() {
           "  --quiet-buserr     don't log bus errors\n"
           "  --exc-log FILE     log every exception and interrupt\n"
           "  --scsi-disk ID:FILE   a disk image at SCSI ID (repeatable)\n"
-          "  --scsi-cdrom ID:FILE  a CD-ROM image at SCSI ID (repeatable)\n");
+          "  --scsi-cdrom ID:FILE  a CD-ROM image at SCSI ID (repeatable)\n"
+          "  --console-script F    drive the console: lines 'expect TEXT' / 'send TEXT'\n"
+          "                        (\\r \\n \\t \\e escapes) / 'wait N' (instructions)\n");
   exit(1);
 }
 
 int main(int argc, char **argv) {
-  std::string kernel, initrd, append, rom, trace_path, exc_path;
+  std::string kernel, initrd, append, rom, trace_path, exc_path, script_path;
   uint32_t ram_mb = 128;
   uint64_t max_insns = UINT64_MAX, trace_from = 0, ns_per_insn = 40;
   uint32_t rtc = (uint32_t)time(nullptr) + 2082844800u;   /* 1904 epoch */
@@ -54,6 +56,7 @@ int main(int argc, char **argv) {
     else if (a == "--exc-log") exc_path = next();
     else if (a == "--scsi-disk") scsi.push_back({next(), false});
     else if (a == "--scsi-cdrom") scsi.push_back({next(), true});
+    else if (a == "--console-script") script_path = next();
     else usage();
   }
   if (kernel.empty() == rom.empty()) {
@@ -82,11 +85,56 @@ int main(int argc, char **argv) {
     if (!trace) { perror(trace_path.c_str()); return 1; }
   }
   if (!exc_path.empty()) cpu.exc_log = fopen(exc_path.c_str(), "w");
+  /* console script: wait for text in the console output, then type */
+  std::vector<std::pair<std::string, std::string>> script;
+  if (!script_path.empty()) {
+    FILE *f = fopen(script_path.c_str(), "r");
+    if (!f) { perror(script_path.c_str()); return 1; }
+    char line[1024];
+    while (fgets(line, sizeof line, f)) {
+      std::string l = line;
+      while (!l.empty() && (l.back() == '\n' || l.back() == '\r')) l.pop_back();
+      if (l.empty() || l[0] == '#') continue;
+      size_t sp = l.find(' ');
+      std::string op = l.substr(0, sp), arg = sp == std::string::npos ? "" : l.substr(sp + 1), un;
+      for (size_t k = 0; k < arg.size(); k++) {
+        if (arg[k] == '\\' && k + 1 < arg.size()) {
+          char e = arg[++k];
+          un += e == 'r' ? '\r' : e == 'n' ? '\n' : e == 't' ? '\t' : e == 'e' ? '\033' : e;
+        } else un += arg[k];
+      }
+      script.push_back({op, un});
+    }
+    fclose(f);
+  }
+  size_t script_pc = 0;
+  std::string seen;
+  uint64_t wait_until = 0;
+  m.scc.on_tx = [&](uint8_t ch) { seen += (char)ch; if (seen.size() > 65536) seen.erase(0, 32768); };
   cpu.reset();
 
   fcntl(0, F_SETFL, fcntl(0, F_GETFL) | O_NONBLOCK);
   while (cpu.icnt < max_insns && !cpu.halted && !m.powered_off()) {
     if (trace && cpu.icnt == trace_from) cpu.trace = trace;
+    if (script_pc < script.size() && (cpu.icnt & 0x3ff) == 0) {
+      auto &st = script[script_pc];
+      if (st.first == "expect") {
+        size_t at = seen.find(st.second);
+        if (at != std::string::npos) {
+          seen.erase(0, at + st.second.size());
+          script_pc++;
+          fprintf(stderr, "[script %zu: saw \"%s\" at %llu]\n", script_pc, st.second.c_str(), (unsigned long long)cpu.icnt);
+        }
+      } else if (st.first == "send") {
+        for (char ch : st.second) m.scc.console_in.push_back((uint8_t)ch);
+        script_pc++;
+      } else if (st.first == "wait") {
+        if (!wait_until) wait_until = cpu.icnt + strtoull(st.second.c_str(), nullptr, 0);
+        if (cpu.icnt >= wait_until) { wait_until = 0; script_pc++; }
+      } else {
+        script_pc++;
+      }
+    }
     if ((cpu.icnt & 0xffff) == 0) {       /* console input */
       char buf[64];
       ssize_t n = ::read(0, buf, sizeof buf);

@@ -2,6 +2,7 @@
 #define __ESCC_HH__
 #include <cstdint>
 #include <deque>
+#include <functional>
 
 /* Zilog 85C30 ESCC, register-compatible with qemu's escc.c (from ss10sim,
  * without its Sun keyboard and mouse). On the Quadra the two channels are
@@ -21,6 +22,7 @@ public:
   chn_t chn[2];
   bool irq = false;
   std::deque<uint8_t> console_in;   /* bytes waiting for channel A's receiver */
+  std::function<void(uint8_t)> on_tx;   /* every byte channel A transmits */
 
   escc_t();
   uint8_t read(uint32_t off);

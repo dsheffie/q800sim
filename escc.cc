@@ -231,6 +231,7 @@ void escc_t::write(uint32_t off, uint8_t v) {
     } else if (c == CHN_A) {
       fputc(s.tx, stdout);
       fflush(stdout);
+      if (on_tx) on_tx(s.tx);
     }
   }
   s.rregs[R_STATUS] |= STATUS_TXEMPTY;
