@@ -6,6 +6,8 @@
 #include "cpu.hh"
 #include "escc.hh"
 #include "esp.hh"
+#include "net.hh"
+#include "sonic.hh"
 #include "via.hh"
 
 /* Macintosh Quadra 800 physical address space and devices. The map and the
@@ -44,6 +46,13 @@ public:
   void idle_until_event() {
     uint64_t now = now_ns(), ev = via1.next_event_ns(), e2 = via2.next_event_ns();
     if (e2 < ev) ev = e2;
+    if (sonic.next_event_ns() < ev) ev = sonic.next_event_ns();
+    if (net) {
+      /* let host traffic in before skipping ahead, so that idle skipping
+       * runs guest time no faster than about 16 ms per host ms */
+      net->poll(1);
+      if (!net->rx.empty()) { idle += 1; return; }
+    }
     if (ev == UINT64_MAX || ev <= now) { idle += 1; return; }
     idle += (ev - now + ns_per_insn - 1) / ns_per_insn;
   }
@@ -63,6 +72,9 @@ public:
   bool fake_rom = false;
   escc_t scc;
   esp_t esp;
+  sonic_t sonic;
+  net_t *net = nullptr;        /* host network (--net), else frames are dropped */
+  void enable_net();
   bool attach_scsi(int id, bool cdrom, const std::string &path);
   /* checkpoints: the CPU, RAM, video memory and every device; disk images
    * are cloned next to the checkpoint (FILE.scsiN), since writes go
@@ -78,6 +90,8 @@ public:
 
 private:
   bool io_read(uint32_t off, int size, uint32_t &v);
+  void service_net(uint64_t now);
+  uint64_t last_net_poll = 0;
   bool io_write(uint32_t off, int size, uint32_t v);
   void be_put32(uint32_t pa, uint32_t v);
 };

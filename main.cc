@@ -24,6 +24,8 @@ static void usage() {
           "  --ns-per-insn N    virtual time per instruction (default 40)\n"
           "  --rtc SECS         RTC seconds since 1904 (default: host time)\n"
           "  --quiet-buserr     don't log bus errors\n"
+          "  --net              Ethernet through user-mode NAT (libslirp): DHCP,\n"
+          "                     DNS and outbound connections from the guest\n"
           "  --exc-log FILE     log every exception and interrupt\n"
           "  --scsi-disk ID:FILE   a disk image at SCSI ID (repeatable)\n"
           "  --scsi-cdrom ID:FILE  a CD-ROM image at SCSI ID (repeatable)\n"
@@ -42,7 +44,7 @@ int main(int argc, char **argv) {
   uint32_t ram_mb = 128;
   uint64_t max_insns = UINT64_MAX, trace_from = 0, ns_per_insn = 40;
   uint32_t rtc = (uint32_t)time(nullptr) + 2082844800u;   /* 1904 epoch */
-  bool quiet_berr = false;
+  bool quiet_berr = false, net = false;
   std::vector<std::pair<std::string, bool>> scsi;
   for (int i = 1; i < argc; i++) {
     std::string a = argv[i];
@@ -58,6 +60,7 @@ int main(int argc, char **argv) {
     else if (a == "--ns-per-insn") ns_per_insn = strtoull(next().c_str(), nullptr, 0);
     else if (a == "--rtc") rtc = (uint32_t)strtoul(next().c_str(), nullptr, 0);
     else if (a == "--quiet-buserr") quiet_berr = true;
+    else if (a == "--net") net = true;
     else if (a == "--exc-log") exc_path = next();
     else if (a == "--scsi-disk") scsi.push_back({next(), false});
     else if (a == "--scsi-cdrom") scsi.push_back({next(), true});
@@ -76,6 +79,7 @@ int main(int argc, char **argv) {
   q800_t m(&cpu, ram_mb, rtc);
   m.ns_per_insn = ns_per_insn;
   m.trace_unmapped = !quiet_berr;
+  if (net) m.enable_net();
   cpu.bus = &m;
   if (!rom.empty() && !m.load_rom(rom)) { fprintf(stderr, "can't load ROM %s\n", rom.c_str()); return 1; }
   if (!kernel.empty() && !m.load_linux(kernel, initrd, append)) return 1;
@@ -127,7 +131,20 @@ int main(int argc, char **argv) {
   size_t script_pc = 0;
   std::string seen;
   uint64_t wait_until = 0;
-  m.scc.on_tx = [&](uint8_t ch) { seen += (char)ch; if (seen.size() > 65536) seen.erase(0, 32768); };
+  /* 'expect' matches the console text with escape sequences and control
+   * characters turned into a space and runs of spaces collapsed, since curses
+   * UIs move the cursor (ESC[nC, ESC[r;cH) instead of printing blanks */
+  int esc = 0;                        /* 0 text, 1 after ESC, 2 in CSI, 3 charset select */
+  auto put_space = [&]() { if (!seen.empty() && seen.back() != ' ') seen += ' '; };
+  m.scc.on_tx = [&](uint8_t ch) {
+    if (esc == 1) { esc = ch == '[' ? 2 : (ch == '(' || ch == ')') ? 3 : 0; return; }
+    if (esc == 2) { if (ch >= 0x40 && ch <= 0x7e) esc = 0; return; }
+    if (esc == 3) { esc = 0; return; }
+    if (ch == 0x1b) { esc = 1; put_space(); return; }
+    if (ch < 0x20 || ch == ' ') { put_space(); return; }
+    seen += (char)ch;
+    if (seen.size() > 65536) seen.erase(0, 32768);
+  };
 
   fcntl(0, F_SETFL, fcntl(0, F_GETFL) | O_NONBLOCK);
   while (cpu.icnt < max_insns && !cpu.halted && !m.powered_off()) {

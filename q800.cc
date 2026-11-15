@@ -4,6 +4,7 @@
 #include <fstream>
 #include <iterator>
 #include <random>
+#include <set>
 #include <unistd.h>
 #include "q800.hh"
 
@@ -16,6 +17,14 @@ q800_t::q800_t(state_t *c, uint32_t ram_mb, uint32_t rtc_seconds)
   ram = (uint8_t *)calloc(ram_size, 1);
   esp.irq_out = [this](bool v) { via2.set_scsi_irq(v); };
   esp.drq_out = [this](bool v) { via2.set_scsi_drq(v); };
+  sonic.dma = [this](uint32_t pa, void *buf, uint32_t len, bool to_mem) {
+    uint8_t *b = (uint8_t *)buf;
+    for (uint32_t i = 0; i < len; i++, pa++) {
+      if (pa >= ram_size) { if (!to_mem) b[i] = 0; continue; }
+      if (to_mem) ram[pa] = b[i]; else b[i] = ram[pa];
+    }
+  };
+  sonic.tx_out = [this](const uint8_t *f, uint32_t len) { if (net) net->send(f, len); };
 }
 
 bool q800_t::attach_scsi(int id, bool cdrom, const std::string &path) {
@@ -40,9 +49,30 @@ static void put_be(uint8_t *p, int size, uint32_t v) {
 
 void q800_t::be_put32(uint32_t pa, uint32_t v) { put_be(ram + pa, 4, v); }
 
+/* Q8_IOLOG=1: report the first access to each unmodeled I/O byte offset */
+static bool iolog = getenv("Q8_IOLOG") != nullptr;
+static void log_unmodeled(const char *what, uint32_t off, uint32_t v, uint32_t pc, uint64_t icnt) {
+  static std::set<uint32_t> seen;
+  if (iolog && seen.insert(off).second)
+    fprintf(stderr, "unmodeled I/O %s +%05x = %02x (pc %08x, icnt %llu)\n", what, off, v, pc, (unsigned long long)icnt);
+}
+
 /* byte-wide devices: compose wider accesses from byte accesses */
 bool q800_t::io_read(uint32_t off, int size, uint32_t &v) {
   if (off >= 0x10100 && off < 0x10200) { v = esp.pdma_read(size); return true; }   /* ESP pseudo-DMA */
+  if (off >= 0xa000 && off < 0xa100) {     /* SONIC: 16-bit registers in the low half of longwords */
+    uint32_t r = sonic.read((off >> 2) & 0x3f);
+    if (size == 4) v = r;
+    else if (size == 2) v = (off & 2) ? r : 0;
+    else v = (off & 3) == 2 ? r >> 8 : (off & 3) == 3 ? (r & 0xff) : 0;
+    return true;
+  }
+  if (off >= 0x8000 && off < 0x9000) {     /* SONIC MAC address PROM */
+    uint32_t r = 0;
+    for (int i = 0; i < size; i++) r = (r << 8) | sonic.prom((off & 0xfff) + i);
+    v = r;
+    return true;
+  }
   if (size > 1) {
     uint32_t r = 0, b;
     for (int i = 0; i < size; i++) {
@@ -58,13 +88,19 @@ bool q800_t::io_read(uint32_t off, int size, uint32_t &v) {
   if (off >= 0xc000 && off < 0xc008) { v = scc.read(off - 0xc000); return true; }
   if (off >= 0xc020 && off < 0xc028) { v = scc.read(off - 0xc020); return true; }
   if (off >= 0x10000 && off < 0x10100) { v = esp.read((off >> 4) & 15); return true; }
-  /* SONIC, ESP, ASC, SWIM, DJMEMC, IOSB: not modeled yet */
+  /* SONIC, ASC, SWIM, DJMEMC, IOSB: not modeled yet */
   v = 0;
+  log_unmodeled("read", off, v, cpu->pc, cpu->icnt);
   return true;
 }
 
 bool q800_t::io_write(uint32_t off, int size, uint32_t v) {
   if (off >= 0x10100 && off < 0x10200) { esp.pdma_write(size, v); return true; }
+  if (off >= 0xa000 && off < 0xa100) {
+    if (size == 4 || (size == 2 && (off & 2))) sonic.write((off >> 2) & 0x3f, (uint16_t)v);
+    return true;                           /* byte and upper-half writes: ignored */
+  }
+  if (off >= 0x8000 && off < 0x9000) return true;
   if (size > 1) {
     for (int i = 0; i < size; i++)
       if (!io_write(off + i, 1, (v >> (8 * (size - 1 - i))) & 0xff)) return false;
@@ -76,6 +112,7 @@ bool q800_t::io_write(uint32_t off, int size, uint32_t v) {
   if (off >= 0xc000 && off < 0xc008) { scc.write(off - 0xc000, (uint8_t)v); return true; }
   if (off >= 0xc020 && off < 0xc028) { scc.write(off - 0xc020, (uint8_t)v); return true; }
   if (off >= 0x10000 && off < 0x10100) { esp.write((off >> 4) & 15, (uint8_t)v); return true; }
+  log_unmodeled("write", off, v, cpu->pc, cpu->icnt);
   return true;
 }
 
@@ -117,18 +154,42 @@ bool q800_t::write(uint32_t pa, int size, uint32_t v) {
   return false;
 }
 
+void q800_t::enable_net() {
+  if (!net) net = new net_t();
+}
+
+/* every millisecond of guest time: service host sockets, and hand waiting
+ * frames to the SONIC while its receiver is on */
+void q800_t::service_net(uint64_t now) {
+  if (now - last_net_poll < 1000000) return;
+  last_net_poll = now;
+  net->poll(0);
+  while (!net->rx.empty() && sonic.can_receive()) {
+    std::vector<uint8_t> f = std::move(net->rx.front());
+    net->rx.pop_front();
+    sonic.receive(f.data(), (uint32_t)f.size());
+  }
+}
+
 int q800_t::irq_level() {
   uint64_t now = now_ns();
   bool v1 = via1.update(now), v2 = via2.update(now);
   scc.poll();
   bool sc = scc.irq;
+  sonic.tick(now);
+  if (net) service_net(now);
+  bool en = sonic.irq();
   if (!via1.auxmode()) {                  /* A/UX table */
+    via2.set_nubus(0, false);
     if (v1) return 6;
     if (sc) return 4;
+    if (en) return 3;
     if (v2) return 2;
     return 0;
   }
-  if (sc) return 4;                       /* classic table */
+  via2.set_nubus(0, en);                  /* classic table: SONIC on NuBus slot 9 */
+  v2 = via2.update(now);
+  if (sc) return 4;
   if (v2) return 2;
   if (v1) return 1;
   return 0;
@@ -249,9 +310,10 @@ bool q800_t::load_linux(const std::string &kernel, const std::string &initrd, co
 #include <copyfile.h>
 #include "ckpt.hh"
 
-static const uint32_t CKPT_MAGIC = 0x51383031;   /* "Q801" */
+static const uint32_t CKPT_MAGIC = 0x51383032;   /* "Q802": adds the SONIC */
+static const uint32_t CKPT_MAGIC_V1 = 0x51383031; /* "Q801" */
 
-template <class A> static void ckpt_machine(A &x, q800_t &m) {
+template <class A> static void ckpt_machine(A &x, q800_t &m, uint32_t magic) {
   m.cpu->ckpt(x);
   uint32_t rs = m.ram_size;
   x.io(rs);
@@ -267,6 +329,7 @@ template <class A> static void ckpt_machine(A &x, q800_t &m) {
   m.via1.ckpt(x);
   m.via2.ckpt(x);
   m.esp.ckpt(x);
+  if (magic != CKPT_MAGIC_V1) m.sonic.ckpt(x);
 }
 
 bool q800_t::save_checkpoint(const std::string &path) {
@@ -276,7 +339,7 @@ bool q800_t::save_checkpoint(const std::string &path) {
     ckpt_out x(f);
     uint32_t magic = CKPT_MAGIC;
     x.io(magic);
-    ckpt_machine(x, *this);
+    ckpt_machine(x, *this, magic);
   } catch (std::exception &e) {
     fprintf(stderr, "%s: %s\n", path.c_str(), e.what());
     fclose(f);
@@ -301,8 +364,8 @@ bool q800_t::restore_checkpoint(const std::string &path) {
     ckpt_in x(f);
     uint32_t magic;
     x.io(magic);
-    if (magic != CKPT_MAGIC) throw std::runtime_error("not a q800sim checkpoint");
-    ckpt_machine(x, *this);
+    if (magic != CKPT_MAGIC && magic != CKPT_MAGIC_V1) throw std::runtime_error("not a q800sim checkpoint");
+    ckpt_machine(x, *this, magic);
   } catch (std::exception &e) {
     fprintf(stderr, "%s: %s\n", path.c_str(), e.what());
     fclose(f);
