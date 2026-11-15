@@ -1,0 +1,61 @@
+#ifndef __Q800_HH__
+#define __Q800_HH__
+#include <cstdint>
+#include <string>
+#include <vector>
+#include "cpu.hh"
+#include "escc.hh"
+#include "via.hh"
+
+/* Macintosh Quadra 800 physical address space and devices. The map and the
+ * interrupt wiring follow qemu's q800 machine (hw/m68k/q800.c, q800-glue.c)
+ * so the simulator can be diffed against
+ *   qemu-system-m68k -M q800
+ * (behavior re-implemented from qemu's sources, not copied):
+ *   0x00000000  RAM (up to 1 GiB; unpopulated RAM space reads 0)
+ *   0x40000000  ROM alias, 0x40800000 ROM (1 MiB)
+ *   0x50000000  I/O, 256 KiB, mirrored through 0x53ffffff:
+ *               +0x00000 VIA1  +0x02000 VIA2  +0x08000 SONIC PROM
+ *               +0x0a000 SONIC +0x0c020 SCC   +0x0e000 DJMEMC
+ *               +0x10000 ESP   +0x14000 ASC   +0x18000 IOSB  +0x1e000 SWIM
+ *   0x5ffffffc  machine ID (0xa55a2bad)
+ *   0xf9000000+ NuBus standard slot space (empty slots bus-error)
+ * Interrupt levels come from the glue: with VIA1 port B bit 6 low (the A/UX
+ * table, which Linux selects) VIA1 is level 6, VIA2 2, SONIC 3, SCC 4, ASC 5;
+ * with it high VIA1 is level 1 and SONIC and ASC go through VIA2. */
+class q800_t : public bus_t {
+public:
+  q800_t(state_t *cpu, uint32_t ram_mb, uint32_t rtc_seconds);
+  ~q800_t();
+
+  bool read(uint32_t pa, int size, uint32_t &v) override;
+  bool write(uint32_t pa, int size, uint32_t v) override;
+  int irq_level() override;
+
+  bool load_rom(const std::string &path);
+  /* direct Linux boot (no ROM): kernel ELF, optional initrd, command line */
+  bool load_linux(const std::string &kernel, const std::string &initrd, const std::string &append);
+
+  uint64_t now_ns() const { return (cpu->icnt + idle) * ns_per_insn; }
+  void idle_tick(uint64_t insns) { idle += insns; }
+  bool powered_off() const { return via2.power_off; }
+
+  state_t *cpu;
+  uint8_t *ram;
+  uint32_t ram_size;
+  std::vector<uint8_t> rom;
+  bool fake_rom = false;
+  escc_t scc;
+  via1_t via1;
+  via2_t via2;
+  uint64_t idle = 0;            /* instructions' worth of time spent stopped */
+  uint64_t ns_per_insn = 40;    /* virtual time per instruction (25 MIPS) */
+  bool trace_unmapped = true;
+
+private:
+  bool io_read(uint32_t off, int size, uint32_t &v);
+  bool io_write(uint32_t off, int size, uint32_t v);
+  void be_put32(uint32_t pa, uint32_t v);
+};
+
+#endif

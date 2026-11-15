@@ -1,0 +1,84 @@
+#ifndef __CPU_HH__
+#define __CPU_HH__
+#include <cstdint>
+#include <cstdio>
+#include <string>
+
+/* Motorola 68040 golden ISS: a plain interpreter, written for clarity (it is
+ * the reference the uisa engine and the RTL are checked against), not speed.
+ *
+ * Every instruction is decoded from its opword each time it runs. An access
+ * fault on a read restarts the instruction, so register changes are made on a
+ * copy of the architectural state and committed only when the instruction
+ * completes; a fault on a write follows the 68040's posted-write model (the
+ * instruction completes and the write is reported in WB3 of the format 7
+ * frame). */
+
+/* physical bus: RAM, ROM and devices (the machine). A false return is a bus
+ * error. */
+class bus_t {
+public:
+  virtual ~bus_t() {}
+  virtual bool read(uint32_t pa, int size, uint32_t &v) = 0;
+  virtual bool write(uint32_t pa, int size, uint32_t v) = 0;
+  /* highest pending interrupt level (0 = none) and its vector at acknowledge
+   * (-1 = autovector) */
+  virtual int irq_level() = 0;
+  virtual int irq_ack(int level) { (void)level; return -1; }
+  /* the RESET instruction */
+  virtual void reset_devices() {}
+};
+
+/* exception vectors */
+enum {
+  VEC_RESET_SP = 0, VEC_RESET_PC = 1, VEC_ACCESS = 2, VEC_ADDRESS = 3, VEC_ILLEGAL = 4,
+  VEC_ZERO_DIV = 5, VEC_CHK = 6, VEC_TRAPV = 7, VEC_PRIV = 8, VEC_TRACE = 9,
+  VEC_LINE_A = 10, VEC_LINE_F = 11, VEC_FORMAT = 14, VEC_UNINIT = 15, VEC_SPURIOUS = 24,
+  VEC_AUTO = 24, VEC_TRAP0 = 32, VEC_FP_BSUN = 48, VEC_FP_INEX = 49, VEC_FP_DZ = 50,
+  VEC_FP_UNFL = 51, VEC_FP_OPERR = 52, VEC_FP_OVFL = 53, VEC_FP_SNAN = 54,
+  VEC_FP_UNIMP = 55
+};
+
+/* SR bits */
+enum : uint16_t {
+  SR_C = 0x0001, SR_V = 0x0002, SR_Z = 0x0004, SR_N = 0x0008, SR_X = 0x0010,
+  SR_I = 0x0700, SR_M = 0x1000, SR_S = 0x2000, SR_T0 = 0x4000, SR_T1 = 0x8000
+};
+
+/* 80-bit extended value of an FP register */
+struct fpx_t {
+  uint16_t se = 0;     /* sign and 15-bit exponent */
+  uint64_t m = 0;      /* explicit-integer-bit mantissa */
+};
+
+class state_t {
+public:
+  /* architectural state */
+  uint32_t d[8] = {0};
+  uint32_t a[8] = {0};         /* a[7] is the active stack pointer */
+  uint32_t usp = 0, isp = 0, msp = 0;   /* the inactive stack pointers */
+  uint32_t pc = 0;
+  uint16_t sr = SR_S | SR_I;   /* CCR included */
+  uint32_t vbr = 0, sfc = 0, dfc = 0, cacr = 0;
+  /* MMU */
+  uint32_t tc = 0, itt0 = 0, itt1 = 0, dtt0 = 0, dtt1 = 0, mmusr = 0, urp = 0, srp = 0;
+  /* FPU */
+  fpx_t fp[8];
+  uint32_t fpcr = 0, fpsr = 0, fpiar = 0;
+  bool fpu_null = true;        /* FSAVE produces a null frame until the FPU is used */
+
+  bool stopped = false;        /* STOP: waiting for an interrupt */
+  bool halted = false;         /* double fault */
+  uint64_t icnt = 0;           /* instructions executed */
+
+  bus_t *bus = nullptr;
+  FILE *trace = nullptr;       /* per-instruction trace (--trace) */
+
+  void reset();                /* load SSP and PC from vectors 0 and 1 */
+  /* execute one instruction (or take a pending interrupt / trace exception) */
+  void step();
+  std::string disasm(uint32_t addr);
+  void dump(FILE *f);
+};
+
+#endif

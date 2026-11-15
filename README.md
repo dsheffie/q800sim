@@ -1,0 +1,36 @@
+# q800sim
+
+A functional Macintosh Quadra 800 (68040) full-system simulator: a plain,
+readable 68040 interpreter meant to be the golden reference for the
+[uisa](https://github.com/dsheffie/uisa) micro-engine and its RTL, plus the
+Quadra 800 machine around it. It follows the shape of
+[ss10sim](https://github.com/dsheffie/ss10sim): the address map and device
+behavior follow qemu's `q800` machine (reimplemented, not copied), so runs can
+be diffed against `qemu-system-m68k -M q800`.
+
+No ISS speed optimizations: every instruction is decoded from its opword each
+time it runs, and the MMU walks the tables on every access (no ATC).
+
+## Status
+
+- CPU: the 68040 integer instruction set, the 68040 MMU (table walk,
+  transparent translation, PTEST), exceptions with 68040 frames (access faults
+  restart the instruction, as qemu does), interrupts, STOP, trace (T1).
+- FPU: FSAVE/FRESTORE and FMOVE/FMOVEM of the control and data registers only;
+  arithmetic is still to come (SoftFloat).
+- Machine: RAM, ROM, the mirrored I/O window, the glue's interrupt levels,
+  VIA1 (timers, 60 Hz/1 Hz ticks, RTC/PRAM, ADB with no devices), VIA2, the
+  SCC (console on channel A), direct Linux boot with qemu's bootinfo records.
+- Not yet: ESP SCSI (port from ss10sim), SONIC Ethernet (port from interp_mips
+  `jazz`), the NuBus framebuffer, ASC, SWIM; the uisa engine.
+
+## Build and run
+
+```sh
+make
+./q800sim --kernel vmlinux --initrd initrd.gz --append "console=ttyS0"
+./q800sim --rom MacROM.bin       # a real Quadra 800 ROM (not in this repo)
+```
+
+Needs capstone (for trace disassembly). `tests/selftest.cc` is a smoke test of
+the interpreter on hand-encoded programs.

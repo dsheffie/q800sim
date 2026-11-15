@@ -1,0 +1,214 @@
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iterator>
+#include <random>
+#include "q800.hh"
+
+static const uint32_t IO_BASE = 0x50000000, IO_END = 0x54000000, IO_SLICE = 0x40000;
+static const uint32_t ROM_BASE = 0x40800000, ROM_ALIAS = 0x40000000, ROM_SIZE = 0x100000;
+static const uint32_t MACHINE_ID_ADDR = 0x5ffffffc, MACHINE_ID = 0xa55a2bad;
+
+q800_t::q800_t(state_t *c, uint32_t ram_mb, uint32_t rtc_seconds)
+    : cpu(c), ram_size(ram_mb << 20), via1(rtc_seconds) {
+  ram = (uint8_t *)calloc(ram_size, 1);
+}
+
+q800_t::~q800_t() { free(ram); }
+
+static uint32_t be(const uint8_t *p, int size) {
+  uint32_t v = 0;
+  for (int i = 0; i < size; i++) v = (v << 8) | p[i];
+  return v;
+}
+static void put_be(uint8_t *p, int size, uint32_t v) {
+  for (int i = size - 1; i >= 0; i--) { p[i] = (uint8_t)v; v >>= 8; }
+}
+
+void q800_t::be_put32(uint32_t pa, uint32_t v) { put_be(ram + pa, 4, v); }
+
+/* byte-wide devices: compose wider accesses from byte accesses */
+bool q800_t::io_read(uint32_t off, int size, uint32_t &v) {
+  if (size > 1) {
+    uint32_t r = 0, b;
+    for (int i = 0; i < size; i++) {
+      if (!io_read(off + i, 1, b)) return false;
+      r = (r << 8) | b;
+    }
+    v = r;
+    return true;
+  }
+  uint64_t now = now_ns();
+  if (off < 0x2000) { v = via1.read(off, now); return true; }
+  if (off < 0x4000) { v = via2.read(off - 0x2000, now); return true; }
+  if (off >= 0xc000 && off < 0xc008) { v = scc.read(off - 0xc000); return true; }
+  if (off >= 0xc020 && off < 0xc028) { v = scc.read(off - 0xc020); return true; }
+  /* SONIC, ESP, ASC, SWIM, DJMEMC, IOSB: not modeled yet */
+  v = 0;
+  return true;
+}
+
+bool q800_t::io_write(uint32_t off, int size, uint32_t v) {
+  if (size > 1) {
+    for (int i = 0; i < size; i++)
+      if (!io_write(off + i, 1, (v >> (8 * (size - 1 - i))) & 0xff)) return false;
+    return true;
+  }
+  uint64_t now = now_ns();
+  if (off < 0x2000) { via1.write(off, (uint8_t)v, now); return true; }
+  if (off < 0x4000) { via2.write(off - 0x2000, (uint8_t)v, now); return true; }
+  if (off >= 0xc000 && off < 0xc008) { scc.write(off - 0xc000, (uint8_t)v); return true; }
+  if (off >= 0xc020 && off < 0xc028) { scc.write(off - 0xc020, (uint8_t)v); return true; }
+  return true;
+}
+
+bool q800_t::read(uint32_t pa, int size, uint32_t &v) {
+  if (pa < 0x40000000) {
+    v = pa + size <= ram_size ? be(ram + pa, size) : 0;
+    return true;
+  }
+  if ((pa >= ROM_BASE && pa < ROM_BASE + ROM_SIZE) || (pa >= ROM_ALIAS && pa < ROM_ALIAS + ROM_SIZE)) {
+    uint32_t off = pa & (ROM_SIZE - 1);
+    if (off + size <= rom.size()) { v = be(rom.data() + off, size); return true; }
+    v = 0;
+    return !rom.empty() || fake_rom;
+  }
+  if (pa >= IO_BASE && pa < IO_END) return io_read(pa & (IO_SLICE - 1), size, v);
+  if (pa == MACHINE_ID_ADDR && size == 4) { v = MACHINE_ID; return true; }
+  if (trace_unmapped) fprintf(stderr, "bus error: read %d at %08x (pc %08x)\n", size, pa, cpu->pc);
+  return false;
+}
+
+bool q800_t::write(uint32_t pa, int size, uint32_t v) {
+  if (pa < 0x40000000) {
+    if (pa + size <= ram_size) put_be(ram + pa, size, v);
+    return true;
+  }
+  if ((pa >= ROM_BASE && pa < ROM_BASE + ROM_SIZE) || (pa >= ROM_ALIAS && pa < ROM_ALIAS + ROM_SIZE))
+    return !rom.empty() || fake_rom;      /* read-only */
+  if (pa >= IO_BASE && pa < IO_END) return io_write(pa & (IO_SLICE - 1), size, v);
+  if (pa == MACHINE_ID_ADDR) return true;
+  if (trace_unmapped) fprintf(stderr, "bus error: write %d at %08x (pc %08x)\n", size, pa, cpu->pc);
+  return false;
+}
+
+int q800_t::irq_level() {
+  uint64_t now = now_ns();
+  bool v1 = via1.update(now), v2 = via2.update(now);
+  scc.poll();
+  bool sc = scc.irq;
+  if (!via1.auxmode()) {                  /* A/UX table */
+    if (v1) return 6;
+    if (sc) return 4;
+    if (v2) return 2;
+    return 0;
+  }
+  if (sc) return 4;                       /* classic table */
+  if (v2) return 2;
+  if (v1) return 1;
+  return 0;
+}
+
+bool q800_t::load_rom(const std::string &path) {
+  std::ifstream f(path, std::ios::binary);
+  if (!f) return false;
+  rom.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+  if (rom.empty() || rom.size() > ROM_SIZE) return false;
+  /* as qemu does at machine init: the reset SP and PC come from RAM 0 and 4,
+   * seeded from the ROM's first two longwords */
+  be_put32(0, be(rom.data(), 4));
+  be_put32(4, ROM_BASE + be(rom.data() + 4, 4));
+  return true;
+}
+
+/* ---------------------------------------------------------------------------
+ * Direct Linux boot
+ * ------------------------------------------------------------------------- */
+
+static bool read_file(const std::string &path, std::vector<uint8_t> &out) {
+  std::ifstream f(path, std::ios::binary);
+  if (!f) return false;
+  out.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+  return true;
+}
+
+/* the PT_LOAD segments of a big-endian 68k ELF32, at their physical addresses */
+static bool load_elf(q800_t &m, const std::vector<uint8_t> &e, uint32_t &entry, uint32_t &high) {
+  if (e.size() < 52 || memcmp(e.data(), "\177ELF", 4) || e[4] != 1 || e[5] != 2) return false;
+  if (be(&e[18], 2) != 4) return false;   /* EM_68K */
+  entry = be(&e[24], 4);
+  uint32_t phoff = be(&e[28], 4), phentsize = be(&e[42], 2), phnum = be(&e[44], 2);
+  high = 0;
+  for (uint32_t i = 0; i < phnum; i++) {
+    const uint8_t *ph = &e[phoff + i * phentsize];
+    if (be(ph, 4) != 1) continue;         /* PT_LOAD */
+    uint32_t off = be(ph + 4, 4), paddr = be(ph + 12, 4), filesz = be(ph + 16, 4), memsz = be(ph + 20, 4);
+    if ((uint64_t)paddr + memsz > m.ram_size || (uint64_t)off + filesz > e.size()) return false;
+    memcpy(m.ram + paddr, &e[off], filesz);
+    memset(m.ram + paddr + filesz, 0, memsz - filesz);
+    if (paddr + memsz > high) high = paddr + memsz;
+  }
+  return true;
+}
+
+enum {
+  BI_LAST = 0x0000, BI_MACHTYPE = 0x0001, BI_CPUTYPE = 0x0002, BI_FPUTYPE = 0x0003, BI_MMUTYPE = 0x0004,
+  BI_MEMCHUNK = 0x0005, BI_RAMDISK = 0x0006, BI_COMMAND_LINE = 0x0007, BI_RNG_SEED = 0x0008,
+  BI_MAC_MODEL = 0x8000, BI_MAC_SCCBASE = 0x8006, BI_MAC_MEMSIZE = 0x8009, BI_MAC_CPUID = 0x800a,
+};
+enum { MACH_MAC = 3, CPU_68040 = 4, FPU_68040 = 4, MMU_68040 = 4, CPUB_68040 = 2, MAC_MODEL_Q800 = 35 };
+
+bool q800_t::load_linux(const std::string &kernel, const std::string &initrd, const std::string &append) {
+  std::vector<uint8_t> k, rd;
+  if (!read_file(kernel, k)) { fprintf(stderr, "can't read %s\n", kernel.c_str()); return false; }
+  uint32_t entry, high;
+  if (!load_elf(*this, k, entry, high)) { fprintf(stderr, "%s: not a loadable 68k ELF\n", kernel.c_str()); return false; }
+  uint32_t rd_base = 0;
+  if (!initrd.empty()) {
+    if (!read_file(initrd, rd)) { fprintf(stderr, "can't read %s\n", initrd.c_str()); return false; }
+    rd_base = (uint32_t)((ram_size - rd.size()) & ~0xfffu);
+    memcpy(ram + rd_base, rd.data(), rd.size());
+  }
+  fake_rom = true;
+  rom.assign(40, 0);
+
+  /* bootinfo records, just past the kernel: tag, total size, data */
+  uint32_t p = (high + 1) & ~1u;
+  auto rec = [&](uint16_t tag, const std::vector<uint32_t> &words) {
+    put_be(ram + p, 2, tag);
+    put_be(ram + p + 2, 2, (uint32_t)(4 + 4 * words.size()));
+    for (size_t i = 0; i < words.size(); i++) be_put32(p + 4 + 4 * (uint32_t)i, words[i]);
+    p += 4 + 4 * (uint32_t)words.size();
+  };
+  rec(BI_MACHTYPE, {MACH_MAC});
+  rec(BI_FPUTYPE, {FPU_68040});
+  rec(BI_MMUTYPE, {MMU_68040});
+  rec(BI_CPUTYPE, {CPU_68040});
+  rec(BI_MAC_CPUID, {CPUB_68040});
+  rec(BI_MAC_MODEL, {MAC_MODEL_Q800});
+  rec(BI_MAC_MEMSIZE, {ram_size >> 20});
+  rec(BI_MEMCHUNK, {0, ram_size});
+  rec(BI_MAC_SCCBASE, {0x5000c020});
+  if (!append.empty()) {
+    uint32_t sz = (uint32_t)((4 + append.size() + 1 + 3) & ~3u);
+    put_be(ram + p, 2, BI_COMMAND_LINE);
+    put_be(ram + p + 2, 2, sz);
+    memset(ram + p + 4, 0, sz - 4);
+    memcpy(ram + p + 4, append.c_str(), append.size());
+    p += sz;
+  }
+  {
+    std::mt19937 rng(0x5eed);             /* deterministic runs */
+    put_be(ram + p, 2, BI_RNG_SEED);
+    put_be(ram + p + 2, 2, 40);
+    put_be(ram + p + 4, 2, 32);
+    for (int i = 0; i < 32; i++) ram[p + 6 + i] = (uint8_t)rng();
+    p += 40;
+  }
+  if (!rd.empty()) rec(BI_RAMDISK, {rd_base, (uint32_t)rd.size()});
+  rec(BI_LAST, {});
+
+  be_put32(4, entry);                     /* the reset PC; SP comes from RAM 0 */
+  return true;
+}

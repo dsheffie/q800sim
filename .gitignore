@@ -1,0 +1,8 @@
+q800sim
+*.o
+*.d
+tests/selftest
+*.dSYM/
+guest/
+*.bin
+*.img

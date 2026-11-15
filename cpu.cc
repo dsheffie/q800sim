@@ -1,0 +1,307 @@
+/* 68040 ISS: memory access through the MMU, exception processing, interrupts
+ * and the per-instruction step. The instructions are in ops.cc and fpu.cc. */
+#include <cstring>
+#include "cpu_int.hh"
+
+/* ---------------------------------------------------------------------------
+ * MMU (68040: TC.E enables translation, TC.P selects 8K pages; the
+ * transparent-translation registers are checked first). There is no ATC: every
+ * access walks the tables, so PFLUSH has nothing to do and stale-ATC behavior
+ * is not modeled.
+ * ------------------------------------------------------------------------- */
+
+static bool tt_match(uint32_t tt, uint32_t va, bool sup) {
+  if (!(tt & 0x8000)) return false;
+  uint32_t base = tt >> 24, mask = (tt >> 16) & 0xff;
+  if (((va >> 24) & ~mask & 0xff) != (base & ~mask & 0xff)) return false;
+  uint32_t sf = (tt >> 13) & 3;           /* 0 user only, 1 supervisor only, 2/3 both */
+  if (sf == 0 && sup) return false;
+  if (sf == 1 && !sup) return false;
+  return true;
+}
+
+static uint32_t phys_rd32(state_t &s, uint32_t pa, bool &berr) {
+  uint32_t v = 0;
+  if (!s.bus->read(pa, 4, v)) berr = true;
+  return v;
+}
+static void phys_wr32(state_t &s, uint32_t pa, uint32_t v) {
+  s.bus->write(pa, 4, v);
+}
+
+/* Translate va. False on a fault (invalid descriptor, write protect,
+ * supervisor-only page, or a bus error during the walk). With probe set
+ * (PTEST), no used/modified bits are written and *mmusr gets the 68040 MMUSR. */
+bool mmu_translate(state_t &s, uint32_t va, bool write, int fc, uint32_t &pa, bool probe, uint32_t *mmusr) {
+  bool sup = fc & 4, insn = (fc & 3) == 2;
+  uint32_t tt0 = insn ? s.itt0 : s.dtt0, tt1 = insn ? s.itt1 : s.dtt1;
+  if (tt_match(tt0, va, sup) || tt_match(tt1, va, sup)) {
+    uint32_t tt = tt_match(tt0, va, sup) ? tt0 : tt1;
+    pa = va;
+    if (mmusr) *mmusr = (va & 0xfffff000) | 0x2 | 0x1 | (tt & 0x4) | ((tt >> 1) & 0x60) | (tt & 0x300);
+    return !(write && (tt & 0x4));
+  }
+  if (!(s.tc & 0x8000)) {
+    pa = va;
+    if (mmusr) *mmusr = 0;
+    return true;
+  }
+  bool p8k = s.tc & 0x4000, berr = false, wp = false;
+  uint32_t root = (sup ? s.srp : s.urp) & 0xfffffe00;
+  uint32_t ra = root + ((va >> 25) & 0x7f) * 4;
+  uint32_t rdsc = phys_rd32(s, ra, berr);
+  if (berr || (rdsc & 3) < 2) goto fault;
+  wp |= rdsc & 4;
+  if (!probe && !(rdsc & 8)) phys_wr32(s, ra, rdsc | 8);
+  {
+    uint32_t pta = (rdsc & 0xfffffe00) + ((va >> 18) & 0x7f) * 4;
+    uint32_t pdsc = phys_rd32(s, pta, berr);
+    if (berr || (pdsc & 3) < 2) goto fault;
+    wp |= pdsc & 4;
+    if (!probe && !(pdsc & 8)) phys_wr32(s, pta, pdsc | 8);
+    uint32_t pga = p8k ? (pdsc & 0xffffff80) + ((va >> 13) & 0x1f) * 4 : (pdsc & 0xffffff00) + ((va >> 12) & 0x3f) * 4;
+    uint32_t pg = phys_rd32(s, pga, berr);
+    if (!berr && (pg & 3) == 2) {          /* indirect */
+      pga = pg & 0xfffffffc;
+      pg = phys_rd32(s, pga, berr);
+    }
+    if (berr || (pg & 3) == 0 || (pg & 3) == 2) goto fault;
+    wp |= pg & 4;
+    uint32_t pmask = p8k ? 0xffffe000 : 0xfffff000;
+    if (mmusr)
+      *mmusr = (pg & pmask) | (pg & 0x7e4) | 0x1;  /* G U1 U0 S CM M W, R */
+    if ((pg & 0x80) && !sup) return false;     /* supervisor only */
+    if (write && wp) return false;
+    if (!probe) {
+      uint32_t npg = pg | 8 | (write ? 0x10 : 0);
+      if (npg != pg) phys_wr32(s, pga, npg);
+    }
+    pa = (pg & pmask) | (va & ~pmask);
+    return true;
+  }
+fault:
+  if (mmusr) *mmusr = berr ? 0x800 : 0;
+  return false;
+}
+
+/* ---------------------------------------------------------------------------
+ * Memory access
+ * ------------------------------------------------------------------------- */
+
+[[noreturn]] static void fault(uint32_t va, bool write, int size, int fc, bool atc, bool ma) {
+  uint16_t ssw = (uint16_t)(fc & 7);
+  ssw |= size == 1 ? SSW_SIZE_B : size == 2 ? SSW_SIZE_W : SSW_SIZE_L;
+  if (!write) ssw |= SSW_RW;
+  if (atc) ssw |= SSW_ATC;
+  if (ma) ssw |= SSW_MA;
+  throw access_fault{va, ssw};
+}
+
+/* one access that does not cross a page */
+static uint32_t access1(state_t &s, uint32_t va, int size, int fc, bool write, uint32_t v, int fsize, bool ma) {
+  uint32_t pa;
+  if (!mmu_translate(s, va, write, fc, pa, false, nullptr)) fault(va, write, fsize, fc, true, ma);
+  if (write) {
+    if (!s.bus->write(pa, size, v)) fault(va, write, fsize, fc, false, ma);
+    return 0;
+  }
+  uint32_t r = 0;
+  if (!s.bus->read(pa, size, r)) fault(va, write, fsize, fc, false, ma);
+  return r;
+}
+
+static bool crosses(uint32_t va, int size) {
+  return ((va & 0xfff) + (uint32_t)size) > 0x1000;
+}
+
+uint32_t mem_read(state_t &s, uint32_t va, int size, int fc) {
+  if (!crosses(va, size)) return access1(s, va, size, fc, false, 0, size, false);
+  uint32_t v = 0;
+  for (int i = 0; i < size; i++) v = (v << 8) | access1(s, va + i, 1, fc, false, 0, size, i > 0);
+  return v;
+}
+
+void mem_write(state_t &s, uint32_t va, int size, uint32_t v, int fc) {
+  if (!crosses(va, size)) { access1(s, va, size, fc, true, v, size, false); return; }
+  for (int i = 0; i < size; i++) access1(s, va + i, 1, fc, true, (v >> (8 * (size - 1 - i))) & 0xff, size, i > 0);
+}
+
+uint16_t fetch16(ctx_t &c) {
+  uint32_t v = mem_read(c.s, c.pc, 2, super(c.s) ? FC_SPROG : FC_UPROG);
+  c.pc += 2;
+  return (uint16_t)v;
+}
+
+uint32_t fetch32(ctx_t &c) {
+  uint32_t hi = fetch16(c);
+  return (hi << 16) | fetch16(c);
+}
+
+/* ---------------------------------------------------------------------------
+ * SR and stack pointers. a[7] is the active stack pointer; usp/isp/msp hold
+ * the inactive ones (the active one's slot is stale).
+ * ------------------------------------------------------------------------- */
+
+uint16_t ccr(const state_t &s) { return s.sr & 0x1f; }
+
+static uint32_t &sp_slot(state_t &s, uint16_t sr) {
+  if (!(sr & SR_S)) return s.usp;
+  return (sr & SR_M) ? s.msp : s.isp;
+}
+
+void set_sr(state_t &s, uint16_t v) {
+  v &= 0xf71f;
+  sp_slot(s, s.sr) = s.a[7];
+  s.sr = v;
+  s.a[7] = sp_slot(s, s.sr);
+}
+
+/* ---------------------------------------------------------------------------
+ * Exceptions
+ * ------------------------------------------------------------------------- */
+
+[[noreturn]] void raise(ctx_t &c, int vec) { throw insn_exc{vec, c.ipc, 0, 0}; }
+[[noreturn]] void raise_trap(ctx_t &c, int vec) { throw insn_exc{vec, c.pc, 2, c.ipc}; }
+
+static void push16(state_t &s, uint16_t v) { s.a[7] -= 2; mem_write(s, s.a[7], 2, v, FC_SDATA); }
+static void push32(state_t &s, uint32_t v) { s.a[7] -= 4; mem_write(s, s.a[7], 4, v, FC_SDATA); }
+
+/* enter supervisor state and return the SR to stack */
+static uint16_t exc_enter(state_t &s) {
+  uint16_t old = s.sr;
+  set_sr(s, (uint16_t)((s.sr | SR_S) & ~(SR_T0 | SR_T1)));
+  return old;
+}
+
+static void exc_vector(state_t &s, int vec) {
+  s.pc = mem_read(s, s.vbr + (uint32_t)vec * 4, 4, FC_SDATA);
+  s.stopped = false;
+}
+
+/* frame for an instruction exception */
+static void take_insn_exc(state_t &s, const insn_exc &e) {
+  uint16_t old = exc_enter(s);
+  uint16_t fv = (uint16_t)((e.fmt << 12) | (e.vec * 4));
+  if (e.fmt == 2 || e.fmt == 3) push32(s, e.addr);
+  if (e.fmt == 4) { push32(s, e.addr); push32(s, e.pc); }   /* ea, then the faulting PC */
+  push16(s, fv);
+  push32(s, e.fmt == 4 ? e.addr : e.pc);
+  push16(s, old);
+  exc_vector(s, e.vec);
+}
+
+/* format 7 access error frame (30 words); the stacked PC is the faulting
+ * instruction, which RTE restarts */
+static void take_access_fault(state_t &s, const access_fault &f, uint32_t ipc) {
+  uint16_t old = exc_enter(s);
+  /* from the top of the frame down: PD3..PD0, WB1D/WB1A, WB2D/WB2A, WB3D/WB3A,
+   * FA, WB1S WB2S WB3S, SSW, EA, then format/vector, PC, SR */
+  for (int i = 0; i < 4; i++) push32(s, 0);      /* PD3..PD0 (MOVE16 data) */
+  push32(s, 0); push32(s, 0);                    /* WB1A, WB1D */
+  push32(s, 0); push32(s, 0);                    /* WB2D, WB2A */
+  push32(s, 0); push32(s, f.addr);               /* WB3D, WB3A */
+  push32(s, f.addr);                             /* FA */
+  push16(s, 0); push16(s, 0); push16(s, 0);      /* WB1S, WB2S, WB3S */
+  push16(s, f.ssw);
+  push32(s, f.addr);                             /* EA */
+  push16(s, (uint16_t)(0x7000 | VEC_ACCESS * 4));
+  push32(s, ipc);
+  push16(s, old);
+  exc_vector(s, VEC_ACCESS);
+}
+
+static void take_interrupt(state_t &s, int level) {
+  int vec = s.bus->irq_ack(level);
+  if (vec < 0) vec = VEC_AUTO + level;
+  uint16_t old = exc_enter(s);
+  push16(s, (uint16_t)(vec * 4));
+  push32(s, s.pc);
+  push16(s, old);
+  if (s.sr & SR_M) {                             /* throwaway frame on the ISP */
+    set_sr(s, (uint16_t)(s.sr & ~SR_M));
+    push16(s, (uint16_t)(0x1000 | vec * 4));
+    push32(s, s.pc);
+    push16(s, old);
+  }
+  s.sr = (uint16_t)((s.sr & ~SR_I) | (level << 8));
+  exc_vector(s, vec);
+}
+
+/* ---------------------------------------------------------------------------
+ * Step
+ * ------------------------------------------------------------------------- */
+
+void state_t::reset() {
+  sr = SR_S | SR_I;
+  vbr = 0;
+  tc = itt0 = itt1 = dtt0 = dtt1 = 0;
+  cacr = 0;
+  fpu_null = true;
+  fpcr = fpsr = fpiar = 0;
+  stopped = halted = false;
+  a[7] = mem_read(*this, 0, 4, FC_SPROG);
+  pc = mem_read(*this, 4, 4, FC_SPROG);
+}
+
+static int last_irq7 = 0;
+
+void state_t::step() {
+  if (halted) return;
+  int lvl = bus->irq_level();
+  bool nmi = lvl == 7 && last_irq7 != 7;
+  last_irq7 = lvl;
+  if (lvl > (int)((sr >> 8) & 7) || nmi) {
+    try {
+      take_interrupt(*this, lvl);
+    } catch (access_fault &) {
+      halted = true;
+    }
+    return;
+  }
+  if (stopped) return;
+
+  state_t snap = *this;
+  ctx_t c(*this);
+  c.ipc = pc;
+  c.pc = pc;
+  bool tracing = sr & SR_T1;
+  try {
+    c.op = fetch16(c);
+    if (trace) fprintf(trace, "%08x: %04x  %s\n", c.ipc, c.op, disasm(c.ipc).c_str());
+    exec_insn(c);
+    icnt++;
+    if (tracing) take_insn_exc(*this, insn_exc{VEC_TRACE, pc, 2, c.ipc});
+  } catch (access_fault &f) {
+    bus_t *b = bus;
+    FILE *t = trace;
+    uint64_t n = icnt;
+    *this = snap;
+    bus = b;
+    trace = t;
+    icnt = n;
+    try {
+      take_access_fault(*this, f, c.ipc);
+    } catch (access_fault &) {
+      halted = true;
+      fprintf(stderr, "double fault at %08x (fault address %08x)\n", c.ipc, f.addr);
+    }
+  } catch (insn_exc &e) {
+    /* the instruction's register effects before the exception are kept only
+     * where the 68040 keeps them (TRAP/CHK/zero-divide set them up already) */
+    icnt++;
+    try {
+      take_insn_exc(*this, e);
+    } catch (access_fault &) {
+      halted = true;
+      fprintf(stderr, "double fault taking vector %d at %08x\n", e.vec, c.ipc);
+    }
+  }
+}
+
+void state_t::dump(FILE *f) {
+  for (int i = 0; i < 8; i++) fprintf(f, "d%d %08x%s", i, d[i], i == 3 || i == 7 ? "\n" : "  ");
+  for (int i = 0; i < 8; i++) fprintf(f, "a%d %08x%s", i, a[i], i == 3 || i == 7 ? "\n" : "  ");
+  fprintf(f, "pc %08x  sr %04x  usp %08x  isp %08x  msp %08x  vbr %08x\n", pc, sr, usp, isp, msp, vbr);
+  fprintf(f, "tc %04x  urp %08x  srp %08x  dtt0 %08x  dtt1 %08x  itt0 %08x  itt1 %08x\n",
+          tc, urp, srp, dtt0, dtt1, itt0, itt1);
+}
