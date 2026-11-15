@@ -40,6 +40,13 @@ public:
 
   uint64_t now_ns() const { return (cpu->icnt + idle) * ns_per_insn; }
   void idle_tick(uint64_t insns) { idle += insns; }
+  /* while the CPU is stopped: advance time to the next device event */
+  void idle_until_event() {
+    uint64_t now = now_ns(), ev = via1.next_event_ns(), e2 = via2.next_event_ns();
+    if (e2 < ev) ev = e2;
+    if (ev == UINT64_MAX || ev <= now) { idle += 1; return; }
+    idle += (ev - now + ns_per_insn - 1) / ns_per_insn;
+  }
   bool powered_off() const { return via2.power_off; }
 
   state_t *cpu;
@@ -57,6 +64,12 @@ public:
   escc_t scc;
   esp_t esp;
   bool attach_scsi(int id, bool cdrom, const std::string &path);
+  /* checkpoints: the CPU, RAM, video memory and every device; disk images
+   * are cloned next to the checkpoint (FILE.scsiN), since writes go
+   * straight to them */
+  bool save_checkpoint(const std::string &path);
+  bool restore_checkpoint(const std::string &path);
+  std::vector<std::string> scsi_paths = std::vector<std::string>(8);
   via1_t via1;
   via2_t via2;
   uint64_t idle = 0;            /* instructions' worth of time spent stopped */

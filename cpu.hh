@@ -70,6 +70,15 @@ public:
   bool stopped = false;        /* STOP: waiting for an interrupt */
   bool halted = false;         /* double fault */
   uint64_t icnt = 0;           /* instructions executed */
+  int last_ipl = 0;            /* the interrupt level last seen (level 7 is edge-triggered) */
+
+  template <class A> void ckpt(A &x) {
+    x.io(d); x.io(a); x.io(usp); x.io(isp); x.io(msp); x.io(pc); x.io(sr);
+    x.io(vbr); x.io(sfc); x.io(dfc); x.io(cacr);
+    x.io(tc); x.io(itt0); x.io(itt1); x.io(dtt0); x.io(dtt1); x.io(mmusr); x.io(urp); x.io(srp);
+    x.io(fp); x.io(fpcr); x.io(fpsr); x.io(fpiar); x.io(fpu_null);
+    x.io(stopped); x.io(halted); x.io(icnt); x.io(last_ipl);
+  }
 
   bus_t *bus = nullptr;
   FILE *trace = nullptr;       /* per-instruction trace (--trace) */

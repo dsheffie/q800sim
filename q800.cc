@@ -4,6 +4,7 @@
 #include <fstream>
 #include <iterator>
 #include <random>
+#include <unistd.h>
 #include "q800.hh"
 
 static const uint32_t IO_BASE = 0x50000000, IO_END = 0x54000000, IO_SLICE = 0x40000;
@@ -22,6 +23,7 @@ bool q800_t::attach_scsi(int id, bool cdrom, const std::string &path) {
   scsi_dev_t *d = new scsi_dev_t(cdrom ? scsi_dev_t::type_t::cdrom : scsi_dev_t::type_t::disk, path);
   if (!d->ok()) { delete d; return false; }
   esp.scsi[id] = d;
+  scsi_paths[id] = path;
   return true;
 }
 
@@ -237,5 +239,75 @@ bool q800_t::load_linux(const std::string &kernel, const std::string &initrd, co
   rec(BI_LAST, {});
 
   be_put32(4, entry);                     /* the reset PC; SP comes from RAM 0 */
+  return true;
+}
+
+/* ---------------------------------------------------------------------------
+ * Checkpoints
+ * ------------------------------------------------------------------------- */
+
+#include <copyfile.h>
+#include "ckpt.hh"
+
+static const uint32_t CKPT_MAGIC = 0x51383031;   /* "Q801" */
+
+template <class A> static void ckpt_machine(A &x, q800_t &m) {
+  m.cpu->ckpt(x);
+  uint32_t rs = m.ram_size;
+  x.io(rs);
+  if (rs != m.ram_size) throw std::runtime_error("RAM size differs from --ram");
+  x.raw(m.ram, m.ram_size);
+  x.io(m.vram);
+  x.io(m.dafb);
+  x.io(m.rom);
+  x.io(m.fake_rom);
+  x.io(m.idle);
+  x.io(m.ns_per_insn);
+  m.scc.ckpt(x);
+  m.via1.ckpt(x);
+  m.via2.ckpt(x);
+  m.esp.ckpt(x);
+}
+
+bool q800_t::save_checkpoint(const std::string &path) {
+  FILE *f = fopen(path.c_str(), "wb");
+  if (!f) { perror(path.c_str()); return false; }
+  try {
+    ckpt_out x(f);
+    uint32_t magic = CKPT_MAGIC;
+    x.io(magic);
+    ckpt_machine(x, *this);
+  } catch (std::exception &e) {
+    fprintf(stderr, "%s: %s\n", path.c_str(), e.what());
+    fclose(f);
+    return false;
+  }
+  fclose(f);
+  for (int i = 0; i < 8; i++) {
+    if (scsi_paths[i].empty()) continue;
+    std::string dst = path + ".scsi" + std::to_string(i);
+    unlink(dst.c_str());
+    if (copyfile(scsi_paths[i].c_str(), dst.c_str(), nullptr, COPYFILE_CLONE | COPYFILE_ALL) != 0)
+      perror(dst.c_str());
+  }
+  fprintf(stderr, "checkpoint %s at instruction %llu\n", path.c_str(), (unsigned long long)cpu->icnt);
+  return true;
+}
+
+bool q800_t::restore_checkpoint(const std::string &path) {
+  FILE *f = fopen(path.c_str(), "rb");
+  if (!f) { perror(path.c_str()); return false; }
+  try {
+    ckpt_in x(f);
+    uint32_t magic;
+    x.io(magic);
+    if (magic != CKPT_MAGIC) throw std::runtime_error("not a q800sim checkpoint");
+    ckpt_machine(x, *this);
+  } catch (std::exception &e) {
+    fprintf(stderr, "%s: %s\n", path.c_str(), e.what());
+    fclose(f);
+    return false;
+  }
+  fclose(f);
   return true;
 }

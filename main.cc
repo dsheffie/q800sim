@@ -27,13 +27,18 @@ static void usage() {
           "  --exc-log FILE     log every exception and interrupt\n"
           "  --scsi-disk ID:FILE   a disk image at SCSI ID (repeatable)\n"
           "  --scsi-cdrom ID:FILE  a CD-ROM image at SCSI ID (repeatable)\n"
+          "  --checkpoint-at N     save a checkpoint at instruction N (repeatable)\n"
+          "  --checkpoint-out F    checkpoint file name (default ckpt.q8; N is appended)\n"
+          "  --restore F           start from a checkpoint (same --ram; attach the\n"
+          "                        F.scsiN disk images it saved)\n"
           "  --console-script F    drive the console: lines 'expect TEXT' / 'send TEXT'\n"
           "                        (\\r \\n \\t \\e escapes) / 'wait N' (instructions)\n");
   exit(1);
 }
 
 int main(int argc, char **argv) {
-  std::string kernel, initrd, append, rom, trace_path, exc_path, script_path;
+  std::string kernel, initrd, append, rom, trace_path, exc_path, script_path, restore, ckpt_out = "ckpt.q8";
+  std::vector<uint64_t> ckpt_at;
   uint32_t ram_mb = 128;
   uint64_t max_insns = UINT64_MAX, trace_from = 0, ns_per_insn = 40;
   uint32_t rtc = (uint32_t)time(nullptr) + 2082844800u;   /* 1904 epoch */
@@ -57,10 +62,13 @@ int main(int argc, char **argv) {
     else if (a == "--scsi-disk") scsi.push_back({next(), false});
     else if (a == "--scsi-cdrom") scsi.push_back({next(), true});
     else if (a == "--console-script") script_path = next();
+    else if (a == "--checkpoint-at") ckpt_at.push_back(strtoull(next().c_str(), nullptr, 0));
+    else if (a == "--checkpoint-out") ckpt_out = next();
+    else if (a == "--restore") restore = next();
     else usage();
   }
-  if (kernel.empty() == rom.empty()) {
-    fprintf(stderr, "give exactly one of --kernel and --rom\n");
+  if (restore.empty() && kernel.empty() == rom.empty()) {
+    fprintf(stderr, "give exactly one of --kernel, --rom and --restore\n");
     usage();
   }
 
@@ -85,6 +93,12 @@ int main(int argc, char **argv) {
     if (!trace) { perror(trace_path.c_str()); return 1; }
   }
   if (!exc_path.empty()) cpu.exc_log = fopen(exc_path.c_str(), "w");
+  if (!restore.empty()) {
+    if (!m.restore_checkpoint(restore)) return 1;
+    fprintf(stderr, "restored %s at instruction %llu\n", restore.c_str(), (unsigned long long)cpu.icnt);
+  } else {
+    cpu.reset();
+  }
   /* console script: wait for text in the console output, then type */
   std::vector<std::pair<std::string, std::string>> script;
   if (!script_path.empty()) {
@@ -98,7 +112,10 @@ int main(int argc, char **argv) {
       size_t sp = l.find(' ');
       std::string op = l.substr(0, sp), arg = sp == std::string::npos ? "" : l.substr(sp + 1), un;
       for (size_t k = 0; k < arg.size(); k++) {
-        if (arg[k] == '\\' && k + 1 < arg.size()) {
+        if (arg[k] == '\\' && k + 3 < arg.size() && arg[k + 1] == 'x') {
+          un += (char)strtol(arg.substr(k + 2, 2).c_str(), nullptr, 16);
+          k += 3;
+        } else if (arg[k] == '\\' && k + 1 < arg.size()) {
           char e = arg[++k];
           un += e == 'r' ? '\r' : e == 'n' ? '\n' : e == 't' ? '\t' : e == 'e' ? '\033' : e;
         } else un += arg[k];
@@ -111,11 +128,12 @@ int main(int argc, char **argv) {
   std::string seen;
   uint64_t wait_until = 0;
   m.scc.on_tx = [&](uint8_t ch) { seen += (char)ch; if (seen.size() > 65536) seen.erase(0, 32768); };
-  cpu.reset();
 
   fcntl(0, F_SETFL, fcntl(0, F_GETFL) | O_NONBLOCK);
   while (cpu.icnt < max_insns && !cpu.halted && !m.powered_off()) {
     if (trace && cpu.icnt == trace_from) cpu.trace = trace;
+    for (uint64_t &at : ckpt_at)
+      if (at && cpu.icnt >= at) { m.save_checkpoint(ckpt_out + "." + std::to_string(at)); at = 0; }
     if (script_pc < script.size() && (cpu.icnt & 0x3ff) == 0) {
       auto &st = script[script_pc];
       if (st.first == "expect") {
@@ -141,12 +159,14 @@ int main(int argc, char **argv) {
       for (ssize_t j = 0; j < n; j++) m.scc.console_in.push_back((uint8_t)(buf[j] == '\n' ? '\r' : buf[j]));
     }
     if (cpu.stopped) {
-      m.idle_tick(64);                    /* let time pass until an interrupt */
+      m.idle_until_event();               /* let time pass until an interrupt */
       cpu.step();
       continue;
     }
     cpu.step();
   }
+  for (uint64_t at : ckpt_at)                /* due at the end of the run */
+    if (at && cpu.icnt >= at) m.save_checkpoint(ckpt_out + "." + std::to_string(at));
   fflush(stdout);
   fprintf(stderr, "\n%llu instructions%s%s\n", (unsigned long long)cpu.icnt,
           cpu.halted ? ", halted" : "", m.powered_off() ? ", powered off" : "");

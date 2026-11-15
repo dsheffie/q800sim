@@ -249,13 +249,11 @@ void state_t::reset() {
   pc = mem_read(*this, 4, 4, FC_SPROG);
 }
 
-static int last_irq7 = 0;
-
 void state_t::step() {
   if (halted) return;
   int lvl = bus->irq_level();
-  bool nmi = lvl == 7 && last_irq7 != 7;
-  last_irq7 = lvl;
+  bool nmi = lvl == 7 && last_ipl != 7;
+  last_ipl = lvl;
   if (lvl > (int)((sr >> 8) & 7) || nmi) {
     try {
       take_interrupt(*this, lvl);
@@ -279,10 +277,12 @@ void state_t::step() {
     if (tracing) take_insn_exc(*this, insn_exc{VEC_TRACE, pc, 2, c.ipc});
   } catch (access_fault &f) {
     FILE *t = trace, *el = exc_log;
+    bus_t *b = bus;
     uint64_t n = icnt;
     *this = snap;
     trace = t;
     exc_log = el;
+    bus = b;
     icnt = n;
     try {
       take_access_fault(*this, f, c.ipc);

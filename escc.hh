@@ -25,6 +25,7 @@ public:
   std::function<void(uint8_t)> on_tx;   /* every byte channel A transmits */
 
   escc_t();
+  template <class A> void ckpt(A &x) { x.io(chn); x.io(irq); x.io(console_in); }
   uint8_t read(uint32_t off);
   void write(uint32_t off, uint8_t v);
   void poll();                      /* feed console input when the receiver is free */

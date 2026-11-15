@@ -22,6 +22,15 @@ public:
   uint32_t pdma_read(int size);
   void pdma_write(int size, uint32_t v);
   bool irq = false, drq = false;
+  template <class A> void ckpt(A &x) {
+    x.io(rregs); x.io(wregs); x.io(fifo); x.io(cmdfifo); x.io(tchi_written); x.io(ti_size); x.io(status);
+    x.io(dma); x.io(do_cmd); x.io(data_in_ready); x.io(ti_cmd); x.io(cmdfifo_cdb_offset); x.io(lun);
+    x.io(identified); x.io(cur_tgt); x.io(req_active); x.io(req_sent);
+    x.io(req.buf); x.io(req.status); x.io(req.is_write); x.io(req.wr_lba); x.io(req.is_mode_select); x.io(req.ms10);
+    x.io(async_off); x.io(async_len); x.io(pdma_cb); x.io(irq); x.io(drq);
+    for (scsi_dev_t *d : scsi)
+      if (d) { x.io(d->sense); x.io(d->unit_attention); x.io(d->bs); x.io(d->power_on_bs); }
+  }
 
 private:
   enum pdma_cb_t { PDMA_NONE, PDMA_SATN, PDMA_SEL, PDMA_SATNS, PDMA_WRITE_RESPONSE, PDMA_DO_DMA };
