@@ -70,9 +70,7 @@ def render(data):
 def main():
     data = open(sys.argv[1], 'rb').read()
     out = sys.argv[2] if len(sys.argv) > 2 else 'screen.png'
-    # start at the last full-screen clear so old frames don't bleed through
-    i = data.rfind(b'\x1b[2J')
-    scr = render(data[i:] if i >= 0 else data)
+    scr = render(data)
     try:
         font = ImageFont.truetype('/System/Library/Fonts/Menlo.ttc', 16)
     except OSError:

@@ -4,6 +4,7 @@
 #include <cstring>
 #include <ctime>
 #include <fcntl.h>
+#include <deque>
 #include <string>
 #include <vector>
 #include <unistd.h>
@@ -105,6 +106,10 @@ int main(int argc, char **argv) {
   }
   /* console script: wait for text in the console output, then type */
   std::vector<std::pair<std::string, std::string>> script;
+  /* 'on TEXT => KEYS' rules: whenever TEXT shows up, type KEYS ondelay
+   * instructions later; independent of the expect/send sequence */
+  std::vector<std::pair<std::string, std::string>> rules;
+  uint64_t rule_delay = 100000000;
   if (!script_path.empty()) {
     FILE *f = fopen(script_path.c_str(), "r");
     if (!f) { perror(script_path.c_str()); return 1; }
@@ -124,18 +129,29 @@ int main(int argc, char **argv) {
           un += e == 'r' ? '\r' : e == 'n' ? '\n' : e == 't' ? '\t' : e == 'e' ? '\033' : e;
         } else un += arg[k];
       }
+      if (op == "on") {
+        size_t arrow = un.find(" => ");
+        if (arrow == std::string::npos) { fprintf(stderr, "%s: 'on' needs TEXT => KEYS\n", script_path.c_str()); return 1; }
+        rules.push_back({un.substr(0, arrow), un.substr(arrow + 4)});
+        continue;
+      }
+      if (op == "ondelay") { rule_delay = strtoull(un.c_str(), nullptr, 0); continue; }
       script.push_back({op, un});
     }
     fclose(f);
   }
   size_t script_pc = 0;
-  std::string seen;
+  std::string seen, seen_on;
+  std::deque<std::pair<uint64_t, std::string>> rule_sends;
   uint64_t wait_until = 0;
   /* 'expect' matches the console text with escape sequences and control
    * characters turned into a space and runs of spaces collapsed, since curses
    * UIs move the cursor (ESC[nC, ESC[r;cH) instead of printing blanks */
   int esc = 0;                        /* 0 text, 1 after ESC, 2 in CSI, 3 charset select */
-  auto put_space = [&]() { if (!seen.empty() && seen.back() != ' ') seen += ' '; };
+  auto put_space = [&]() {
+    if (!seen.empty() && seen.back() != ' ') seen += ' ';
+    if (!seen_on.empty() && seen_on.back() != ' ') seen_on += ' ';
+  };
   m.scc.on_tx = [&](uint8_t ch) {
     if (esc == 1) { esc = ch == '[' ? 2 : (ch == '(' || ch == ')') ? 3 : 0; return; }
     if (esc == 2) { if (ch >= 0x40 && ch <= 0x7e) esc = 0; return; }
@@ -144,6 +160,8 @@ int main(int argc, char **argv) {
     if (ch < 0x20 || ch == ' ') { put_space(); return; }
     seen += (char)ch;
     if (seen.size() > 65536) seen.erase(0, 32768);
+    seen_on += (char)ch;
+    if (seen_on.size() > 65536) seen_on.erase(0, 32768);
   };
 
   fcntl(0, F_SETFL, fcntl(0, F_GETFL) | O_NONBLOCK);
@@ -151,6 +169,22 @@ int main(int argc, char **argv) {
     if (trace && cpu.icnt == trace_from) cpu.trace = trace;
     for (uint64_t &at : ckpt_at)
       if (at && cpu.icnt >= at) { m.save_checkpoint(ckpt_out + "." + std::to_string(at)); at = 0; }
+    if (!rules.empty() && (cpu.icnt & 0x3ff) == 0) {
+      size_t best = std::string::npos, which = 0;
+      for (size_t k = 0; k < rules.size(); k++) {
+        size_t at = seen_on.find(rules[k].first);
+        if (at != std::string::npos && (best == std::string::npos || at < best)) { best = at; which = k; }
+      }
+      if (best != std::string::npos) {
+        seen_on.erase(0, best + rules[which].first.size());
+        rule_sends.push_back({cpu.icnt + rule_delay, rules[which].second});
+        fprintf(stderr, "[on: saw \"%s\" at %llu]\n", rules[which].first.c_str(), (unsigned long long)cpu.icnt);
+      }
+      while (!rule_sends.empty() && cpu.icnt >= rule_sends.front().first) {
+        for (char ch : rule_sends.front().second) m.scc.console_in.push_back((uint8_t)ch);
+        rule_sends.pop_front();
+      }
+    }
     if (script_pc < script.size() && (cpu.icnt & 0x3ff) == 0) {
       auto &st = script[script_pc];
       if (st.first == "expect") {
