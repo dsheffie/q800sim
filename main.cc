@@ -169,7 +169,10 @@ int main(int argc, char **argv) {
   size_t rule_max = 0;                 /* the longest 'on' text */
   for (auto &r : rules) rule_max = std::max(rule_max, r.first.size());
   fcntl(0, F_SETFL, fcntl(0, F_GETFL) | O_NONBLOCK);
+  bool guest_reset = false;
   while (cpu.icnt < max_insns && !cpu.halted && !m.powered_off()) {
+    /* direct boot has no ROM: Linux's reboot jumps to the ROM reset entry */
+    if (m.fake_rom && (cpu.pc & 0xfff00000) == 0x40800000) { guest_reset = true; break; }
     if (trace && cpu.icnt == trace_from) cpu.trace = trace;
     if (cpu.icnt >= next_ckpt) {
       next_ckpt = UINT64_MAX;
@@ -232,8 +235,9 @@ int main(int argc, char **argv) {
   for (uint64_t at : ckpt_at)                /* due at the end of the run */
     if (at && cpu.icnt >= at) m.save_checkpoint(ckpt_out + "." + std::to_string(at));
   fflush(stdout);
-  fprintf(stderr, "\n%llu instructions%s%s\n", (unsigned long long)cpu.icnt,
-          cpu.halted ? ", halted" : "", m.powered_off() ? ", powered off" : "");
+  fprintf(stderr, "\n%llu instructions%s%s%s\n", (unsigned long long)cpu.icnt,
+          cpu.halted ? ", halted" : "", m.powered_off() ? ", powered off" : "",
+          guest_reset ? ", guest reset" : "");
   if (cpu.halted) cpu.dump(stderr);
   if (const char *pk = getenv("Q8_PEEK")) {    /* debugging: translate a VA */
     uint32_t va = (uint32_t)strtoul(pk, nullptr, 16), pa = 0, mmusr = 0;
