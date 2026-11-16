@@ -26,7 +26,7 @@ static uint32_t phys_rd32(state_t &s, uint32_t pa, bool &berr) {
   return v;
 }
 static void phys_wr32(state_t &s, uint32_t pa, uint32_t v) {
-  s.bus->write(pa, 4, v);
+  s.bus->walk_write(pa, 4, v);
 }
 
 /* Translate va. False on a fault (invalid descriptor, write protect,
@@ -277,7 +277,11 @@ void state_t::reset() {
 }
 
 void state_t::step() {
-  if (halted) return;
+  if (halted || service_interrupt() || stopped) return;
+  exec_one();
+}
+
+bool state_t::service_interrupt() {
   int lvl = bus->irq_level();
   bool nmi = lvl == 7 && last_ipl != 7;
   last_ipl = lvl;
@@ -287,10 +291,12 @@ void state_t::step() {
     } catch (access_fault &) {
       halted = true;
     }
-    return;
+    return true;
   }
-  if (stopped) return;
+  return false;
+}
 
+void state_t::exec_one() {
   /* access faults restart the instruction: save the registers it may change
    * (the integer and control registers d..srp, and the FPU's fp..fpu_null
    * for line F) and put them back on a fault */

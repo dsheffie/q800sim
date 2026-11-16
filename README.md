@@ -8,8 +8,9 @@ Quadra 800 machine around it. It follows the shape of
 behavior follow qemu's `q800` machine (reimplemented, not copied), so runs can
 be diffed against `qemu-system-m68k -M q800`.
 
-No ISS speed optimizations: every instruction is decoded from its opword each
-time it runs, and the MMU walks the tables on every access (no ATC).
+No ISS speed optimizations beyond what the 68040 itself has: every instruction
+is decoded from its opword each time it runs; translations are cached in a
+TLB that behaves like the 68040's ATC.
 
 ## Status
 
@@ -25,8 +26,31 @@ time it runs, and the MMU walks the tables on every access (no ATC).
   SCC (console on channel A), the 53C96 ESP SCSI controller with pseudo-DMA
   and SCSI-2 disk / CD-ROM targets (from ss10sim), the built-in video's VRAM,
   direct Linux boot with qemu's bootinfo records.
-- Not yet: SONIC Ethernet (port from interp_mips `jazz`), the video's
-  declaration ROM and a display window, ASC, SWIM; the uisa engine.
+- SONIC Ethernet (DP83932) with a libslirp user-mode NAT backend (`--net`).
+- Checkpoints (`--checkpoint-at`, `--restore`), console scripts.
+- The uisa engine as a second execution mode (below).
+- Not yet: the video's declaration ROM and a display window, ASC, SWIM.
+
+## Execution engines
+
+`--engine interp` (the default) runs the 68040 interpreter. `--engine uisa`
+runs guest instructions as uisa code instead: the PLA micro-op flows, the
+MOVEM sequencer and millicode from a [uisa](https://github.com/dsheffie/uisa)
+checkout (`UISA=../uisa` in the Makefile; run `make` there first to generate
+its tables). uisa's loads go through this machine's MMU and bus, its stores
+are held back until the instruction completes, and its exceptions are taken
+in uisa millicode. Interrupts, access faults, the FPU, STOP/RESET, trace mode
+and millicode operations with no routine yet run on the interpreter; the
+report at exit counts each.
+
+`--uisa-check` checks every instruction uisa runs against the interpreter
+before committing it. The interpreter reruns the instruction on a replay bus:
+RAM as it was before the instruction, device reads served from uisa's own
+device reads (so no device sees an access twice), writes captured. Registers,
+SR, PC, control registers and the bytes stored are compared. On a mismatch
+the interpreter's result is committed, so the run stays correct while uisa
+bugs are reported; `--uisa-check=stop` ends the run at the first one.
+`Q8_UISA_INJECT=N` corrupts the Nth checked result, to test the checker.
 
 ## Build and run
 
@@ -35,6 +59,7 @@ make
 ./q800sim --kernel vmlinux --initrd initrd.gz --append "console=ttyS0" \
   --scsi-disk 0:disk.img --scsi-cdrom 3:debian.iso
 ./q800sim --rom MacROM.bin       # a real Quadra 800 ROM (not in this repo)
+./q800sim --kernel vmlinux ... --engine uisa --uisa-check
 ```
 
 Needs capstone (for trace disassembly). `tests/selftest.cc` is a smoke test of

@@ -10,6 +10,7 @@
 #include <vector>
 #include <unistd.h>
 #include "q800.hh"
+#include "uisa_mode.hh"
 #include "cpu_int.hh"
 
 static void usage() {
@@ -29,6 +30,12 @@ static void usage() {
           "  --net              Ethernet through user-mode NAT (libslirp): DHCP,\n"
           "                     DNS and outbound connections from the guest\n"
           "  --exc-log FILE     log every exception and interrupt\n"
+          "  --engine E         execute on 'interp' (the 68040 interpreter, default)\n"
+          "                     or 'uisa' (uisa PLA flows and millicode, with the\n"
+          "                     interpreter for what uisa cannot run yet)\n"
+          "  --uisa-check[=stop]  with --engine uisa: check every uisa instruction\n"
+          "                     against the interpreter before committing it;\n"
+          "                     '=stop' ends the run at the first mismatch\n"
           "  --scsi-disk ID:FILE   a disk image at SCSI ID (repeatable)\n"
           "  --scsi-cdrom ID:FILE  a CD-ROM image at SCSI ID (repeatable)\n"
           "  --checkpoint-at N     save a checkpoint at instruction N (repeatable)\n"
@@ -46,7 +53,7 @@ int main(int argc, char **argv) {
   uint32_t ram_mb = 128;
   uint64_t max_insns = UINT64_MAX, trace_from = 0, ns_per_insn = 40;
   uint32_t rtc = (uint32_t)time(nullptr) + 2082844800u;   /* 1904 epoch */
-  bool quiet_berr = false, net = false;
+  bool quiet_berr = false, net = false, use_uisa = false, uisa_check = false, uisa_stop = false;
   std::vector<std::pair<std::string, bool>> scsi;
   for (int i = 1; i < argc; i++) {
     std::string a = argv[i];
@@ -63,6 +70,13 @@ int main(int argc, char **argv) {
     else if (a == "--rtc") rtc = (uint32_t)strtoul(next().c_str(), nullptr, 0);
     else if (a == "--quiet-buserr") quiet_berr = true;
     else if (a == "--net") net = true;
+    else if (a == "--engine") {
+      std::string e = next();
+      if (e == "uisa") use_uisa = true;
+      else if (e != "interp") usage();
+    }
+    else if (a == "--uisa-check") uisa_check = true;
+    else if (a == "--uisa-check=stop") uisa_check = uisa_stop = true;
     else if (a == "--exc-log") exc_path = next();
     else if (a == "--scsi-disk") scsi.push_back({next(), false});
     else if (a == "--scsi-cdrom") scsi.push_back({next(), true});
@@ -104,6 +118,13 @@ int main(int argc, char **argv) {
     fprintf(stderr, "restored %s at instruction %llu\n", restore.c_str(), (unsigned long long)cpu.icnt);
   } else {
     cpu.reset();
+  }
+  uisa_mode_t *engine = nullptr;
+  if (uisa_check && !use_uisa) { fprintf(stderr, "--uisa-check needs --engine uisa\n"); return 1; }
+  if (use_uisa) {
+    engine = uisa_mode_t::create(cpu, uisa_check);
+    if (!engine) { fprintf(stderr, "this q800sim was built without uisa (see UISA in the Makefile)\n"); return 1; }
+    engine->stop_on_mismatch = uisa_stop;
   }
   /* console script: wait for text in the console output, then type */
   std::vector<std::pair<std::string, std::string>> script;
@@ -230,7 +251,12 @@ int main(int argc, char **argv) {
       cpu.step();
       continue;
     }
-    cpu.step();
+    if (engine) {
+      engine->step();
+      if (engine->stopped_on_mismatch) break;
+    } else {
+      cpu.step();
+    }
   }
   for (uint64_t at : ckpt_at)                /* due at the end of the run */
     if (at && cpu.icnt >= at) m.save_checkpoint(ckpt_out + "." + std::to_string(at));
@@ -239,6 +265,7 @@ int main(int argc, char **argv) {
           cpu.halted ? ", halted" : "", m.powered_off() ? ", powered off" : "",
           guest_reset ? ", guest reset" : "");
   if (cpu.halted) cpu.dump(stderr);
+  if (engine) { engine->report(stderr); delete engine; }
   if (const char *pk = getenv("Q8_PEEK")) {    /* debugging: translate a VA */
     uint32_t va = (uint32_t)strtoul(pk, nullptr, 16), pa = 0, mmusr = 0;
     bool ok = mmu_translate(cpu, va, false, FC_SDATA, pa, true, &mmusr);

@@ -33,6 +33,9 @@ public:
   /* host memory behind a 4 KiB physical page that is plain RAM (cached in
    * the TLB so hits skip the bus), or nullptr */
   virtual uint8_t *host_page(uint32_t pa) { (void)pa; return nullptr; }
+  /* a used/modified-bit update by the table walk (a checker's replay bus
+   * keeps these apart from the instruction's own stores) */
+  virtual bool walk_write(uint32_t pa, int size, uint32_t v) { return write(pa, size, v); }
 };
 
 /* exception vectors */
@@ -91,7 +94,8 @@ public:
   struct tlb_e { uint32_t tag = 0; bool wok = false; uint32_t pa = 0; uint8_t *host = nullptr; };
   static constexpr int TLB_N = 1024;
   tlb_e tlb[TLB_N];
-  void tlb_flush() { for (tlb_e &e : tlb) e.tag = 0; }
+  uint64_t tlb_gen = 0;        /* counts flushes */
+  void tlb_flush() { for (tlb_e &e : tlb) e.tag = 0; tlb_gen++; }
 
   bus_t *bus = nullptr;
   FILE *trace = nullptr;       /* per-instruction trace (--trace) */
@@ -100,6 +104,10 @@ public:
   void reset();                /* load SSP and PC from vectors 0 and 1 */
   /* execute one instruction (or take a pending interrupt / trace exception) */
   void step();
+  /* the parts of step(): take a pending interrupt (true if one was taken or
+   * the CPU halted trying), and run one instruction on the interpreter */
+  bool service_interrupt();
+  void exec_one();
   std::string disasm(uint32_t addr);
   void dump(FILE *f);
 };
