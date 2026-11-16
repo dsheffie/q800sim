@@ -186,6 +186,7 @@ public:
       if (!writable(w)) { n_store_fault++; s.exec_one(); return; }
     n_kind[res.kind]++;
     uops += res.uops;
+    uops_kind[res.kind] += res.uops;
     if (res.raised) n_exc++;
     if (inject && n_checked + 1 == inject) {    /* checker self-test: corrupt one result */
       u.r[0] ^= 0x10000;
@@ -205,6 +206,11 @@ public:
             (unsigned long long)total, total ? 100.0 * eng / total : 0.0, (unsigned long long)n_kind[K_PLA],
             (unsigned long long)n_kind[K_SEQUENCER], (unsigned long long)n_kind[K_MILLICODE],
             eng ? (double)uops / eng : 0.0);
+    fprintf(f, "  uops per instruction:");
+    for (int k : {K_PLA, K_SEQUENCER, K_MILLICODE})
+      fprintf(f, " %s %.2f (%.1f%% of uops)", engine_kind_name(k), n_kind[k] ? (double)uops_kind[k] / n_kind[k] : 0.0,
+              uops ? 100.0 * uops_kind[k] / uops : 0.0);
+    fprintf(f, "\n");
     fprintf(f, "  on the interpreter: fallback %llu, fault %llu, store fault %llu, opword fault %llu",
             (unsigned long long)n_fallback, (unsigned long long)n_fault, (unsigned long long)n_store_fault,
             (unsigned long long)n_interp_fault);
@@ -228,6 +234,7 @@ private:
   uint64_t ref_gen = ~0ull;
   uint64_t inject = 0;            /* Q8_UISA_INJECT: the checked instruction to corrupt */
   uint64_t n_kind[K_NUM] = {}, n_policy[P_NUM] = {}, uops = 0, n_exc = 0;
+  uint64_t uops_kind[K_NUM] = {};  /* PLA uops (and trap millicode), sequencer uops, millicode words */
   uint64_t n_fallback = 0, n_fault = 0, n_store_fault = 0, n_interp_fault = 0;
   uint64_t n_checked = 0, n_mismatch = 0;
   std::map<uint16_t, per_op_t> fallback, mismatch;
