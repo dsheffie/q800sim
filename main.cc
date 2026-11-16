@@ -4,6 +4,7 @@
 #include <cstring>
 #include <ctime>
 #include <fcntl.h>
+#include <algorithm>
 #include <deque>
 #include <string>
 #include <vector>
@@ -164,11 +165,19 @@ int main(int argc, char **argv) {
     if (seen_on.size() > 65536) seen_on.erase(0, 32768);
   };
 
+  uint64_t next_ckpt = 0;              /* the earliest pending --checkpoint-at */
+  size_t rule_max = 0;                 /* the longest 'on' text */
+  for (auto &r : rules) rule_max = std::max(rule_max, r.first.size());
   fcntl(0, F_SETFL, fcntl(0, F_GETFL) | O_NONBLOCK);
   while (cpu.icnt < max_insns && !cpu.halted && !m.powered_off()) {
     if (trace && cpu.icnt == trace_from) cpu.trace = trace;
-    for (uint64_t &at : ckpt_at)
-      if (at && cpu.icnt >= at) { m.save_checkpoint(ckpt_out + "." + std::to_string(at)); at = 0; }
+    if (cpu.icnt >= next_ckpt) {
+      next_ckpt = UINT64_MAX;
+      for (uint64_t &at : ckpt_at) {
+        if (at && cpu.icnt >= at) { m.save_checkpoint(ckpt_out + "." + std::to_string(at)); at = 0; }
+        if (at) next_ckpt = std::min(next_ckpt, at);
+      }
+    }
     if (!rules.empty() && (cpu.icnt & 0x3ff) == 0) {
       size_t best = std::string::npos, which = 0;
       for (size_t k = 0; k < rules.size(); k++) {
@@ -179,6 +188,8 @@ int main(int argc, char **argv) {
         seen_on.erase(0, best + rules[which].first.size());
         rule_sends.push_back({cpu.icnt + rule_delay, rules[which].second});
         fprintf(stderr, "[on: saw \"%s\" at %llu]\n", rules[which].first.c_str(), (unsigned long long)cpu.icnt);
+      } else if (seen_on.size() >= rule_max) {
+        seen_on.erase(0, seen_on.size() - (rule_max - 1));   /* keep only what could still start a match */
       }
       while (!rule_sends.empty() && cpu.icnt >= rule_sends.front().first) {
         for (char ch : rule_sends.front().second) m.scc.console_in.push_back((uint8_t)ch);
@@ -193,6 +204,8 @@ int main(int argc, char **argv) {
           seen.erase(0, at + st.second.size());
           script_pc++;
           fprintf(stderr, "[script %zu: saw \"%s\" at %llu]\n", script_pc, st.second.c_str(), (unsigned long long)cpu.icnt);
+        } else if (!st.second.empty() && seen.size() >= st.second.size()) {
+          seen.erase(0, seen.size() - (st.second.size() - 1));
         }
       } else if (st.first == "send") {
         for (char ch : st.second) m.scc.console_in.push_back((uint8_t)ch);

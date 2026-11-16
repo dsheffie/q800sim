@@ -53,7 +53,7 @@ uint16_t fetch16(ctx_t &c);
 uint32_t fetch32(ctx_t &c);
 
 /* MMU */
-bool mmu_translate(state_t &s, uint32_t va, bool write, int fc, uint32_t &pa, bool probe, uint32_t *mmusr);
+bool mmu_translate(state_t &s, uint32_t va, bool write, int fc, uint32_t &pa, bool probe, uint32_t *mmusr, bool *wok = nullptr);
 
 /* SR with the stack-pointer switch */
 void set_sr(state_t &s, uint16_t v);

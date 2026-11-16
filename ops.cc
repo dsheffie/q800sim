@@ -569,6 +569,7 @@ static void movec(ctx_t &c) {
       case 0x806: case 0x807: v &= 0xfffffe00; break;
     }
     if (active) s.a[7] = v; else *p = v;
+    if ((code >= 0x003 && code <= 0x007) || code == 0x806 || code == 0x807) s.tlb_flush();
   } else {
     uint32_t v = active ? s.a[7] : *p;
     if (rn < 8) s.d[rn] = v; else s.a[rn - 8] = v;
@@ -1190,7 +1191,7 @@ static void lineF(ctx_t &c) {
   int cpid = (op >> 9) & 7;
   if (cpid == 1) { exec_fpu(c); return; }
   if ((op & 0xff00) == 0xf400) { need_super(c); return; }     /* CINV/CPUSH: no caches modeled */
-  if ((op & 0xffe0) == 0xf500) { need_super(c); return; }     /* PFLUSH: no ATC */
+  if ((op & 0xffe0) == 0xf500) { need_super(c); s.tlb_flush(); return; }   /* PFLUSH (all forms flush everything) */
   if ((op & 0xffd8) == 0xf548) {                              /* PTESTW / PTESTR (An) */
     need_super(c);
     uint32_t va = s.a[op & 7], pa, mmusr = 0;

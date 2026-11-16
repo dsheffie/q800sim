@@ -7,7 +7,10 @@
 /* Motorola 68040 golden ISS: a plain interpreter, written for clarity (it is
  * the reference the uisa engine and the RTL are checked against), not speed.
  *
- * Every instruction is decoded from its opword each time it runs. An access
+ * Every instruction is decoded from its opword each time it runs. Address
+ * translation goes through a TLB that behaves like the 68040's ATC (flushed by
+ * PFLUSH and by writes to TC, URP, SRP and the TT registers; a write re-walks
+ * the tables unless the page's M bit is already set). An access
  * fault on a read restarts the instruction, so register changes are made on a
  * copy of the architectural state and committed only when the instruction
  * completes; a fault on a write follows the 68040's posted-write model (the
@@ -27,6 +30,9 @@ public:
   virtual int irq_ack(int level) { (void)level; return -1; }
   /* the RESET instruction */
   virtual void reset_devices() {}
+  /* host memory behind a 4 KiB physical page that is plain RAM (cached in
+   * the TLB so hits skip the bus), or nullptr */
+  virtual uint8_t *host_page(uint32_t pa) { (void)pa; return nullptr; }
 };
 
 /* exception vectors */
@@ -79,6 +85,13 @@ public:
     x.io(fp); x.io(fpcr); x.io(fpsr); x.io(fpiar); x.io(fpu_null);
     x.io(stopped); x.io(halted); x.io(icnt); x.io(last_ipl);
   }
+
+  /* TLB: direct-mapped, 4 KiB pages, tagged with the function code; not
+   * architectural state (never checkpointed or restored by a fault) */
+  struct tlb_e { uint32_t tag = 0; bool wok = false; uint32_t pa = 0; uint8_t *host = nullptr; };
+  static constexpr int TLB_N = 1024;
+  tlb_e tlb[TLB_N];
+  void tlb_flush() { for (tlb_e &e : tlb) e.tag = 0; }
 
   bus_t *bus = nullptr;
   FILE *trace = nullptr;       /* per-instruction trace (--trace) */

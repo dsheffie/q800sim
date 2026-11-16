@@ -1,13 +1,13 @@
 /* 68040 ISS: memory access through the MMU, exception processing, interrupts
  * and the per-instruction step. The instructions are in ops.cc and fpu.cc. */
+#include <cstdlib>
 #include <cstring>
 #include "cpu_int.hh"
 
 /* ---------------------------------------------------------------------------
  * MMU (68040: TC.E enables translation, TC.P selects 8K pages; the
- * transparent-translation registers are checked first). There is no ATC: every
- * access walks the tables, so PFLUSH has nothing to do and stale-ATC behavior
- * is not modeled.
+ * transparent-translation registers are checked first). Translations are
+ * cached in the TLB (cpu.hh), flushed where the 68040 flushes its ATC.
  * ------------------------------------------------------------------------- */
 
 static bool tt_match(uint32_t tt, uint32_t va, bool sup) {
@@ -32,18 +32,22 @@ static void phys_wr32(state_t &s, uint32_t pa, uint32_t v) {
 /* Translate va. False on a fault (invalid descriptor, write protect,
  * supervisor-only page, or a bus error during the walk). With probe set
  * (PTEST), no used/modified bits are written and *mmusr gets the 68040 MMUSR. */
-bool mmu_translate(state_t &s, uint32_t va, bool write, int fc, uint32_t &pa, bool probe, uint32_t *mmusr) {
+/* *wok: the translation also allows writes with no further table update
+ * (writable, and the page's M bit already set) */
+bool mmu_translate(state_t &s, uint32_t va, bool write, int fc, uint32_t &pa, bool probe, uint32_t *mmusr, bool *wok) {
   bool sup = fc & 4, insn = (fc & 3) == 2;
   uint32_t tt0 = insn ? s.itt0 : s.dtt0, tt1 = insn ? s.itt1 : s.dtt1;
   if (tt_match(tt0, va, sup) || tt_match(tt1, va, sup)) {
     uint32_t tt = tt_match(tt0, va, sup) ? tt0 : tt1;
     pa = va;
     if (mmusr) *mmusr = (va & 0xfffff000) | 0x2 | 0x1 | (tt & 0x4) | ((tt >> 1) & 0x60) | (tt & 0x300);
+    if (wok) *wok = !(tt & 0x4);
     return !(write && (tt & 0x4));
   }
   if (!(s.tc & 0x8000)) {
     pa = va;
     if (mmusr) *mmusr = 0;
+    if (wok) *wok = true;
     return true;
   }
   bool p8k = s.tc & 0x4000, berr = false, wp = false;
@@ -77,6 +81,7 @@ bool mmu_translate(state_t &s, uint32_t va, bool write, int fc, uint32_t &pa, bo
       if (npg != pg) phys_wr32(s, pga, npg);
     }
     pa = (pg & pmask) | (va & ~pmask);
+    if (wok) *wok = !wp && (write || (pg & 0x10));
     return true;
   }
 fault:
@@ -99,8 +104,29 @@ fault:
 
 /* one access that does not cross a page */
 static uint32_t access1(state_t &s, uint32_t va, int size, int fc, bool write, uint32_t v, int fsize, bool ma) {
-  uint32_t pa;
-  if (!mmu_translate(s, va, write, fc, pa, false, nullptr)) fault(va, write, fsize, fc, true, ma);
+  uint32_t tag = (va & ~0xfffu) | 8 | (uint32_t)(fc & 7);
+  state_t::tlb_e &e = s.tlb[((va >> 12) ^ ((uint32_t)(fc & 3) << 8)) & (state_t::TLB_N - 1)];
+  if (e.tag != tag || (write && !e.wok)) {
+    uint32_t tpa;
+    bool wok = false;
+    if (!mmu_translate(s, va, write, fc, tpa, false, nullptr, &wok)) fault(va, write, fsize, fc, true, ma);
+    e.tag = tag;
+    e.wok = wok;
+    e.pa = tpa & ~0xfffu;
+    e.host = s.bus->host_page(e.pa);
+  }
+  uint32_t off = va & 0xfff;
+  if (e.host) {                          /* plain RAM: no bus call */
+    uint8_t *p = e.host + off;
+    if (write) {
+      for (int i = size - 1; i >= 0; i--) { p[i] = (uint8_t)v; v >>= 8; }
+      return 0;
+    }
+    uint32_t r = 0;
+    for (int i = 0; i < size; i++) r = (r << 8) | p[i];
+    return r;
+  }
+  uint32_t pa = e.pa | off;
   if (write) {
     if (!s.bus->write(pa, size, v)) fault(va, write, fsize, fc, false, ma);
     return 0;
@@ -245,6 +271,7 @@ void state_t::reset() {
   fpu_null = true;
   fpcr = fpsr = fpiar = 0;
   stopped = halted = false;
+  tlb_flush();
   a[7] = mem_read(*this, 0, 4, FC_SPROG);
   pc = mem_read(*this, 4, 4, FC_SPROG);
 }
@@ -264,26 +291,30 @@ void state_t::step() {
   }
   if (stopped) return;
 
-  state_t snap = *this;
+  /* access faults restart the instruction: save the registers it may change
+   * (the integer and control registers d..srp, and the FPU's fp..fpu_null
+   * for line F) and put them back on a fault */
+  char *ib = reinterpret_cast<char *>(d), *fb = reinterpret_cast<char *>(fp);
+  const size_t isz = reinterpret_cast<char *>(&srp + 1) - ib, fsz = reinterpret_cast<char *>(&fpu_null + 1) - fb;
+  char isnap[160], fsnap[176];
+  static_assert(sizeof isnap >= 4 * 30, "snapshot size");
+  bool fsaved = false;
+  if (isz > sizeof isnap || fsz > sizeof fsnap) abort();
+  memcpy(isnap, ib, isz);
   ctx_t c(*this);
   c.ipc = pc;
   c.pc = pc;
   bool tracing = sr & SR_T1;
   try {
     c.op = fetch16(c);
+    if ((c.op >> 12) == 0xf) { memcpy(fsnap, fb, fsz); fsaved = true; }
     if (trace) fprintf(trace, "%08x: %04x  %s\n", c.ipc, c.op, disasm(c.ipc).c_str());
     exec_insn(c);
     icnt++;
     if (tracing) take_insn_exc(*this, insn_exc{VEC_TRACE, pc, 2, c.ipc});
   } catch (access_fault &f) {
-    FILE *t = trace, *el = exc_log;
-    bus_t *b = bus;
-    uint64_t n = icnt;
-    *this = snap;
-    trace = t;
-    exc_log = el;
-    bus = b;
-    icnt = n;
+    memcpy(ib, isnap, isz);
+    if (fsaved) memcpy(fb, fsnap, fsz);
     try {
       take_access_fault(*this, f, c.ipc);
     } catch (access_fault &) {

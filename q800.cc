@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -59,6 +60,7 @@ static void log_unmodeled(const char *what, uint32_t off, uint32_t v, uint32_t p
 
 /* byte-wide devices: compose wider accesses from byte accesses */
 bool q800_t::io_read(uint32_t off, int size, uint32_t &v) {
+  irq_dirty = true;
   if (off >= 0x10100 && off < 0x10200) { v = esp.pdma_read(size); return true; }   /* ESP pseudo-DMA */
   if (off >= 0xa000 && off < 0xa100) {     /* SONIC: 16-bit registers in the low half of longwords */
     uint32_t r = sonic.read((off >> 2) & 0x3f);
@@ -95,6 +97,7 @@ bool q800_t::io_read(uint32_t off, int size, uint32_t &v) {
 }
 
 bool q800_t::io_write(uint32_t off, int size, uint32_t v) {
+  irq_dirty = true;
   if (off >= 0x10100 && off < 0x10200) { esp.pdma_write(size, v); return true; }
   if (off >= 0xa000 && off < 0xa100) {
     if (size == 4 || (size == 2 && (off & 2))) sonic.write((off >> 2) & 0x3f, (uint16_t)v);
@@ -173,6 +176,24 @@ void q800_t::service_net(uint64_t now) {
 
 int q800_t::irq_level() {
   uint64_t now = now_ns();
+  if (!irq_dirty && now < irq_recheck_ns) return irq_cached;
+  irq_dirty = false;
+  irq_cached = irq_compute(now);
+  uint64_t ev = now + 100000;
+  ev = std::min(ev, via1.next_event_ns());
+  ev = std::min(ev, via2.next_event_ns());
+  ev = std::min(ev, sonic.next_event_ns());
+  irq_recheck_ns = ev;
+  return irq_cached;
+}
+
+uint8_t *q800_t::host_page(uint32_t pa) {
+  if (watch_pa != 0xffffffffu) return nullptr;    /* Q8_WATCH sees every write */
+  if (pa < 0x40000000 && pa + 0x1000 <= ram_size) return ram + pa;
+  return nullptr;
+}
+
+int q800_t::irq_compute(uint64_t now) {
   bool v1 = via1.update(now), v2 = via2.update(now);
   scc.poll();
   bool sc = scc.irq;
@@ -372,5 +393,7 @@ bool q800_t::restore_checkpoint(const std::string &path) {
     return false;
   }
   fclose(f);
+  cpu->tlb_flush();
+  irq_dirty = true;
   return true;
 }

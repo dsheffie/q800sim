@@ -35,6 +35,7 @@ public:
   bool read(uint32_t pa, int size, uint32_t &v) override;
   bool write(uint32_t pa, int size, uint32_t v) override;
   int irq_level() override;
+  uint8_t *host_page(uint32_t pa) override;
 
   bool load_rom(const std::string &path);
   /* direct Linux boot (no ROM): kernel ELF, optional initrd, command line */
@@ -44,6 +45,7 @@ public:
   void idle_tick(uint64_t insns) { idle += insns; }
   /* while the CPU is stopped: advance time to the next device event */
   void idle_until_event() {
+    irq_dirty = true;
     uint64_t now = now_ns(), ev = via1.next_event_ns(), e2 = via2.next_event_ns();
     if (e2 < ev) ev = e2;
     if (sonic.next_event_ns() < ev) ev = sonic.next_event_ns();
@@ -91,6 +93,13 @@ public:
 private:
   bool io_read(uint32_t off, int size, uint32_t &v);
   void service_net(uint64_t now);
+  /* the interrupt level only changes at a device event or on an I/O access,
+   * so it is recomputed only then (and at least every 100 us of guest time,
+   * for console input and the network) */
+  bool irq_dirty = true;
+  int irq_cached = 0;
+  uint64_t irq_recheck_ns = 0;
+  int irq_compute(uint64_t now);
   uint64_t last_net_poll = 0;
   bool io_write(uint32_t off, int size, uint32_t v);
   void be_put32(uint32_t pa, uint32_t v);
