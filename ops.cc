@@ -753,6 +753,12 @@ static void line4(ctx_t &c) {
     raise(c, VEC_ILLEGAL);
   }
   if (szb == 3) raise(c, VEC_ILLEGAL);
+  /* only NEGX, CLR, NEG, NOT and TST are left: any other opword is illegal,
+   * raised at decode before the EA's (An)+ / -(An) touches the register */
+  switch (op & 0xff00) {
+    case 0x4000: case 0x4200: case 0x4400: case 0x4600: case 0x4a00: break;
+    default: raise(c, VEC_ILLEGAL);
+  }
   int size = size_from(szb);
   if (!is_data_alterable(mode, reg)) {
     if ((op & 0xff00) == 0x4a00 && is_valid(mode, reg) && !(size == 1 && mode == 1)) {
