@@ -53,7 +53,11 @@ uint16_t fetch16(ctx_t &c);
 uint32_t fetch32(ctx_t &c);
 
 /* MMU */
-bool mmu_translate(state_t &s, uint32_t va, bool write, int fc, uint32_t &pa, bool probe, uint32_t *mmusr, bool *wok = nullptr);
+/* *cm: the 68040 cache mode of the translation (CM: 0 cachable write-through,
+ * 1 cachable copyback, 2 noncachable serialized, 3 noncachable), or CM_NOMMU
+ * with translation off and no TTR match */
+static constexpr uint8_t CM_NOMMU = 4;
+bool mmu_translate(state_t &s, uint32_t va, bool write, int fc, uint32_t &pa, bool probe, uint32_t *mmusr, bool *wok = nullptr, uint8_t *cm = nullptr);
 
 /* SR with the stack-pointer switch */
 void set_sr(state_t &s, uint16_t v);

@@ -2,6 +2,8 @@
 #define __CPU_HH__
 #include <cstdint>
 #include <cstdio>
+#include <map>
+#include <unordered_map>
 #include <string>
 
 /* Motorola 68040 golden ISS: a plain interpreter, written for clarity (it is
@@ -91,7 +93,22 @@ public:
 
   /* TLB: direct-mapped, 4 KiB pages, tagged with the function code; not
    * architectural state (never checkpointed or restored by a fault) */
-  struct tlb_e { uint32_t tag = 0; bool wok = false; uint32_t pa = 0; uint8_t *host = nullptr; };
+  struct tlb_e { uint32_t tag = 0; bool wok = false; uint8_t cm = 0; uint32_t pa = 0; uint8_t *host = nullptr; };
+  /* data loads by cache mode (cpu_int.hh CM_*; 5 = data cache disabled in CACR)
+   * and target (0 RAM, 1 device/other bus); device loads by physical page.
+   * Statistics only (Q8_LDSTATS), not architectural. */
+  struct ld_stats_t { uint64_t n[6][2] = {}; std::map<uint32_t, uint64_t> dev_pages; } ld_stats;
+  /* Q8_LDSTATS: can the instruction's PC predict that a data access is
+   * uncached?  Keys: [0] the PC alone, [1] the PC, load/store and the access's
+   * index within the instruction.  Per key, the last outcome and whether it was
+   * ever uncached.  pred[key][predictor][truth][predicted]; cold = first sight. */
+  bool ldstats = false;
+  uint32_t cur_ipc = 0, cur_nacc = 0;
+  struct uc_pred_t {
+    std::unordered_map<uint64_t, uint8_t> tab[2];
+    uint64_t pred[2][2][2][2] = {}, cold[2][2] = {};
+    std::unordered_map<uint32_t, uint64_t> mixed_uc, mixed_c;   /* by PC */
+  } ucp;
   static constexpr int TLB_N = 1024;
   tlb_e tlb[TLB_N];
   uint64_t tlb_gen = 0;        /* counts flushes */

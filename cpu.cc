@@ -34,7 +34,7 @@ static void phys_wr32(state_t &s, uint32_t pa, uint32_t v) {
  * (PTEST), no used/modified bits are written and *mmusr gets the 68040 MMUSR. */
 /* *wok: the translation also allows writes with no further table update
  * (writable, and the page's M bit already set) */
-bool mmu_translate(state_t &s, uint32_t va, bool write, int fc, uint32_t &pa, bool probe, uint32_t *mmusr, bool *wok) {
+bool mmu_translate(state_t &s, uint32_t va, bool write, int fc, uint32_t &pa, bool probe, uint32_t *mmusr, bool *wok, uint8_t *cm) {
   bool sup = fc & 4, insn = (fc & 3) == 2;
   uint32_t tt0 = insn ? s.itt0 : s.dtt0, tt1 = insn ? s.itt1 : s.dtt1;
   if (tt_match(tt0, va, sup) || tt_match(tt1, va, sup)) {
@@ -42,12 +42,14 @@ bool mmu_translate(state_t &s, uint32_t va, bool write, int fc, uint32_t &pa, bo
     pa = va;
     if (mmusr) *mmusr = (va & 0xfffff000) | 0x2 | 0x1 | (tt & 0x4) | (tt & 0x60) | (tt & 0x300);
     if (wok) *wok = !(tt & 0x4);
+    if (cm) *cm = (uint8_t)((tt >> 5) & 3);
     return !(write && (tt & 0x4));
   }
   if (!(s.tc & 0x8000)) {
     pa = va;
     if (mmusr) *mmusr = 0;
     if (wok) *wok = true;
+    if (cm) *cm = CM_NOMMU;
     return true;
   }
   bool p8k = s.tc & 0x4000, berr = false, wp = false;
@@ -82,6 +84,7 @@ bool mmu_translate(state_t &s, uint32_t va, bool write, int fc, uint32_t &pa, bo
     }
     pa = (pg & pmask) | (va & ~pmask);
     if (wok) *wok = !wp && (write || (pg & 0x10));
+    if (cm) *cm = (uint8_t)((pg >> 5) & 3);
     return true;
   }
 fault:
@@ -109,13 +112,37 @@ static uint32_t access1(state_t &s, uint32_t va, int size, int fc, bool write, u
   if (e.tag != tag || (write && !e.wok)) {
     uint32_t tpa;
     bool wok = false;
-    if (!mmu_translate(s, va, write, fc, tpa, false, nullptr, &wok)) fault(va, write, fsize, fc, true, ma);
+    uint8_t cm = CM_NOMMU;
+    if (!mmu_translate(s, va, write, fc, tpa, false, nullptr, &wok, &cm)) fault(va, write, fsize, fc, true, ma);
     e.tag = tag;
     e.wok = wok;
+    e.cm = cm;
     e.pa = tpa & ~0xfffu;
     e.host = s.bus->host_page(e.pa);
   }
   uint32_t off = va & 0xfff;
+  if (!write && (fc & 3) != 2) {         /* data loads, by cache mode (Q8_LDSTATS) */
+    state_t::ld_stats_t &st = s.ld_stats;
+    const int k = !(s.cacr & 0x80000000u) ? 5 : e.cm;   /* 5: CACR.DE off */
+    st.n[k][e.host ? 0 : 1]++;
+    if (!e.host) st.dev_pages[e.pa]++;
+  }
+  if (s.ldstats && (fc & 3) != 2) {      /* uncached-by-PC prediction study */
+    const bool uc = !(s.cacr & 0x80000000u) || e.cm == 2 || e.cm == 3;
+    const uint32_t idx = s.cur_nacc < 127 ? s.cur_nacc : 127;
+    s.cur_nacc++;
+    const uint64_t keys[2] = {s.cur_ipc, ((uint64_t)s.cur_ipc << 8) | (write ? 0x80u : 0u) | idx};
+    for (int k = 0; k < 2; k++) {
+      uint8_t &t = s.ucp.tab[k][keys[k]];
+      if (!(t & 4)) s.ucp.cold[k][uc]++;
+      else {
+        s.ucp.pred[k][0][uc][t & 1]++;          /* last outcome */
+        s.ucp.pred[k][1][uc][(t >> 1) & 1]++;   /* ever uncached (sticky) */
+      }
+      t = (uint8_t)(4 | (uc ? 3 : (t & 2)));
+    }
+    (uc ? s.ucp.mixed_uc : s.ucp.mixed_c)[s.cur_ipc]++;
+  }
   if (e.host) {                          /* plain RAM: no bus call */
     uint8_t *p = e.host + off;
     if (write) {
@@ -282,6 +309,7 @@ void state_t::step() {
 }
 
 bool state_t::service_interrupt() {
+  cur_ipc = 0;                          /* Q8_LDSTATS: frame pushes are not an instruction's */
   int lvl = bus->irq_level();
   bool nmi = lvl == 7 && last_ipl != 7;
   last_ipl = lvl;
@@ -310,6 +338,8 @@ void state_t::exec_one() {
   ctx_t c(*this);
   c.ipc = pc;
   c.pc = pc;
+  cur_ipc = pc;
+  cur_nacc = 0;
   bool tracing = sr & SR_T1;
   try {
     c.op = fetch16(c);

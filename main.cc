@@ -120,6 +120,7 @@ int main(int argc, char **argv) {
   } else {
     cpu.reset();
   }
+  cpu.ldstats = getenv("Q8_LDSTATS") != nullptr;
   uisa_mode_t *engine = nullptr;
   if (uisa_check && !use_uisa) { fprintf(stderr, "--uisa-check needs --engine uisa\n"); return 1; }
   if (use_uisa) {
@@ -270,6 +271,49 @@ int main(int argc, char **argv) {
           guest_reset ? ", guest reset" : "");
   if (cpu.halted) cpu.dump(stderr);
   if (engine) { engine->report(stderr); delete engine; }
+  if (getenv("Q8_LDSTATS")) {                 /* uncached prediction by PC */
+    const state_t::uc_pred_t &u = cpu.ucp;
+    static const char *const kn[2] = {"PC", "PC+ld/st+access index"}, *const pn[2] = {"last outcome", "ever uncached"};
+    for (int k = 0; k < 2; k++) {
+      fprintf(stderr, "uncached by %s: %zu keys, cold cached %llu uncached %llu\n", kn[k], u.tab[k].size(),
+              (unsigned long long)u.cold[k][0], (unsigned long long)u.cold[k][1]);
+      for (int p = 0; p < 2; p++) {
+        const uint64_t tp = u.pred[k][p][1][1], fn = u.pred[k][p][1][0], fp = u.pred[k][p][0][1], tn = u.pred[k][p][0][0];
+        fprintf(stderr, "  %-14s uncached: %llu predicted, %llu missed (%.4f%%); cached: %llu falsely predicted uncached (%.5f%% of cached)\n",
+                pn[p], (unsigned long long)tp, (unsigned long long)fn, 100.0 * (double)fn / (double)((tp + fn) ? tp + fn : 1),
+                (unsigned long long)fp, 100.0 * (double)fp / (double)((fp + tn) ? fp + tn : 1));
+      }
+    }
+    std::vector<std::pair<uint64_t, uint32_t>> mx;
+    for (const auto &kv : u.mixed_uc) {
+      auto it = u.mixed_c.find(kv.first);
+      if (it != u.mixed_c.end()) mx.push_back({kv.second, kv.first});
+    }
+    std::sort(mx.rbegin(), mx.rend());
+    fprintf(stderr, "PCs with both cached and uncached accesses: %zu (of %zu that were ever uncached)\n", mx.size(), u.mixed_uc.size());
+    for (size_t i = 0; i < mx.size() && i < 15; i++)
+      fprintf(stderr, "  pc %08x: uncached %llu cached %llu  %s\n", mx[i].second, (unsigned long long)mx[i].first,
+              (unsigned long long)u.mixed_c.at(mx[i].second), cpu.disasm(mx[i].second).c_str());
+  }
+  if (getenv("Q8_LDSTATS")) {                 /* data loads by 68040 cache mode */
+    static const char *const cmn[6] = {"cachable write-through", "cachable copyback",
+                                       "noncachable serialized", "noncachable",
+                                       "MMU off, no TTR match", "CACR data cache off"};
+    const state_t::ld_stats_t &st = cpu.ld_stats;
+    uint64_t tot = 0;
+    for (int k = 0; k < 6; k++) tot += st.n[k][0] + st.n[k][1];
+    fprintf(stderr, "data loads: %llu\n", (unsigned long long)tot);
+    for (int k = 0; k < 6; k++)
+      if (st.n[k][0] + st.n[k][1])
+        fprintf(stderr, "  %-24s RAM %12llu  device %10llu  (%.4f%% of loads)\n", cmn[k],
+                (unsigned long long)st.n[k][0], (unsigned long long)st.n[k][1],
+                100.0 * (double)(st.n[k][0] + st.n[k][1]) / (double)(tot ? tot : 1));
+    std::vector<std::pair<uint64_t, uint32_t>> pg;
+    for (const auto &kv : st.dev_pages) pg.push_back({kv.second, kv.first});
+    std::sort(pg.rbegin(), pg.rend());
+    for (size_t i = 0; i < pg.size() && i < 12; i++)
+      fprintf(stderr, "  device page %08x: %llu loads\n", pg[i].second, (unsigned long long)pg[i].first);
+  }
   if (const char *pk = getenv("Q8_PEEK")) {    /* debugging: translate a VA */
     uint32_t va = (uint32_t)strtoul(pk, nullptr, 16), pa = 0, mmusr = 0;
     bool ok = mmu_translate(cpu, va, false, FC_SDATA, pa, true, &mmusr);
