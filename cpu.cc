@@ -40,7 +40,7 @@ bool mmu_translate(state_t &s, uint32_t va, bool write, int fc, uint32_t &pa, bo
   if (tt_match(tt0, va, sup) || tt_match(tt1, va, sup)) {
     uint32_t tt = tt_match(tt0, va, sup) ? tt0 : tt1;
     pa = va;
-    if (mmusr) *mmusr = (va & 0xfffff000) | 0x2 | 0x1 | (tt & 0x4) | ((tt >> 1) & 0x60) | (tt & 0x300);
+    if (mmusr) *mmusr = (va & 0xfffff000) | 0x2 | 0x1 | (tt & 0x4) | (tt & 0x60) | (tt & 0x300);
     if (wok) *wok = !(tt & 0x4);
     return !(write && (tt & 0x4));
   }
