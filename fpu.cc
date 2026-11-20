@@ -528,6 +528,10 @@ void exec_fpu(ctx_t &c) {
       return;
     }
     case 4: case 5: {                     /* FSAVE / FRESTORE */
+      /* an invalid EA is illegal before privileged: FSAVE takes control
+       * alterable or -(An), FRESTORE control or (An)+ */
+      bool ctl = mode == 2 || mode == 5 || mode == 6 || (mode == 7 && reg <= (type == 4 ? 1 : 3));
+      if (!(ctl || mode == (type == 4 ? 4 : 3))) raise(c, VEC_ILLEGAL);
       if (!super(s)) raise(c, VEC_PRIV);
       uint32_t a;
       if (type == 4 && mode == 4) { s.a[reg] -= 4; a = s.a[reg]; }

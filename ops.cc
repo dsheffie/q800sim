@@ -259,10 +259,10 @@ static void cas2(ctx_t &c, int size) {
 
 static void moves(ctx_t &c, int size) {
   state_t &s = c.s;
+  int mode = (c.op >> 3) & 7, reg = c.op & 7;
+  if (!is_mem_alterable(mode, reg)) raise(c, VEC_ILLEGAL);   /* an invalid EA is illegal before privileged */
   need_super(c);
   uint16_t ext = fetch16(c);
-  int mode = (c.op >> 3) & 7, reg = c.op & 7;
-  if (!is_mem_alterable(mode, reg)) raise(c, VEC_ILLEGAL);
   int rn = (ext >> 12) & 15;
   if (ext & 0x800) {                     /* Rn -> <ea> */
     uint32_t v = rn < 8 ? s.d[rn] : s.a[rn - 8];
@@ -635,8 +635,8 @@ static void line4(ctx_t &c) {
   }
   switch (op & 0xffc0) {
     case 0x40c0:                         /* MOVE from SR */
+      if (!is_data_alterable(mode, reg)) raise(c, VEC_ILLEGAL);   /* an invalid EA is illegal before privileged */
       need_super(c);
-      if (!is_data_alterable(mode, reg)) raise(c, VEC_ILLEGAL);
       { ea_t e = decode_ea(c, mode, reg, 2); ea_write(c, e, 2, s.sr); }
       return;
     case 0x42c0:                         /* MOVE from CCR */
@@ -648,8 +648,8 @@ static void line4(ctx_t &c) {
       { ea_t e = decode_ea(c, mode, reg, 2); s.sr = (uint16_t)((s.sr & 0xff00) | (ea_read(c, e, 2) & 0x1f)); }
       return;
     case 0x46c0:                         /* MOVE to SR */
+      if (!is_data(mode, reg)) raise(c, VEC_ILLEGAL);   /* an invalid EA is illegal before privileged */
       need_super(c);
-      if (!is_data(mode, reg)) raise(c, VEC_ILLEGAL);
       { ea_t e = decode_ea(c, mode, reg, 2); set_sr(s, (uint16_t)ea_read(c, e, 2)); }
       return;
     case 0x4800:
