@@ -174,7 +174,12 @@ public:
     if (check) { lbus.reads.clear(); lbus.on = true; }
     int st = engine_step(op, u, host, res);
     if (check) lbus.on = false;
-    if (st == E_FAULT) { n_fault++; s.exec_one(); return; }
+    if (st == E_FAULT) {
+      n_fault++;
+      if (res.pnr_violation) pnr(op, res.pnr_mpc, res.pnr_fault_mpc, "load");
+      s.exec_one();
+      return;
+    }
     if (st == E_FALLBACK) {
       n_fallback++;
       per_op_t &f = fallback[op];
@@ -183,10 +188,17 @@ public:
       return;
     }
     for (const EngineStore &w : res.stores)
-      if (!writable(w)) { n_store_fault++; s.exec_one(); return; }
+      if (!writable(w)) {
+        n_store_fault++;
+        if (res.store_after_pnr(w)) pnr(op, res.pnr_mpc, 0, "store");
+        s.exec_one();
+        return;
+      }
     n_kind[res.kind]++;
     uops += res.uops;
     uops_kind[res.kind] += res.uops;
+    len_hist[res.kind][std::min(res.ilen, 24u)]++;
+    if (res.full_ext) n_full_ext++;
     if (res.raised) n_exc++;
     if (inject && n_checked + 1 == inject) {    /* checker self-test: corrupt one result */
       u.r[0] ^= 0x10000;
@@ -219,7 +231,11 @@ public:
     if (check)
       fprintf(f, "  checked against the interpreter: %llu, mismatches %llu\n", (unsigned long long)n_checked,
               (unsigned long long)n_mismatch);
+    report_lengths(f, eng);
+    fprintf(f, "  point-of-no-return violations (a fault after a millicode routine's first guest-visible write): %llu\n",
+            (unsigned long long)n_pnr);
     print_top(f, "fallbacks", fallback);
+    print_top(f, "point-of-no-return violations", pnr_ops);
     if (check) print_top(f, "mismatches", mismatch);
   }
 
@@ -235,9 +251,47 @@ private:
   uint64_t inject = 0;            /* Q8_UISA_INJECT: the checked instruction to corrupt */
   uint64_t n_kind[K_NUM] = {}, n_policy[P_NUM] = {}, uops = 0, n_exc = 0;
   uint64_t uops_kind[K_NUM] = {};  /* PLA uops (and trap millicode), sequencer uops, millicode words */
+  uint64_t len_hist[K_NUM][25] = {}, n_full_ext = 0;   /* instruction length in bytes, by flow kind */
   uint64_t n_fallback = 0, n_fault = 0, n_store_fault = 0, n_interp_fault = 0;
-  uint64_t n_checked = 0, n_mismatch = 0;
+  uint64_t n_checked = 0, n_mismatch = 0, n_pnr = 0;
+  std::map<uint16_t, per_op_t> pnr_ops;
+
+  /* a fault after the routine's point of no return: the 68k instruction
+   * could not be restarted on hardware (here the interpreter reruns it) */
+  void pnr(uint16_t op, uint32_t commit_mpc, uint32_t fault_mpc, const char *what) {
+    n_pnr++;
+    per_op_t &p = pnr_ops[op];
+    char b[128];
+    if (fault_mpc) snprintf(b, sizeof b, "%s fault at millicode %05x after a guest write at %05x", what, fault_mpc, commit_mpc);
+    else snprintf(b, sizeof b, "%s fault after a guest write at millicode %05x", what, commit_mpc);
+    if (!p.n++) p.why = b;
+    if (n_pnr <= 20)
+      fprintf(stderr, "uisa point of no return: insn %llu pc %08x op %04x [%s]: %s\n", (unsigned long long)s.icnt,
+              s.pc, op, s.disasm(s.pc).c_str(), b);
+  }
   std::map<uint16_t, per_op_t> fallback, mismatch;
+
+  void report_lengths(FILE *f, uint64_t eng) {
+    if (!eng) return;
+    fprintf(f, "  instruction length (uisa instructions, extension words included):\n");
+    fprintf(f, "    bytes %12s %7s %7s %12s %12s %12s\n", "count", "%", "cum %", "pla", "sequencer", "millicode");
+    uint64_t cum = 0, bytes = 0, within[25] = {};
+    for (unsigned n = 0; n < 25; n++) {
+      uint64_t c = len_hist[K_PLA][n] + len_hist[K_SEQUENCER][n] + len_hist[K_MILLICODE][n];
+      cum += c;
+      bytes += c * n;
+      within[n] = cum;
+      if (!c) continue;
+      fprintf(f, "    %5u %12llu %6.2f%% %6.2f%% %12llu %12llu %12llu\n", n, (unsigned long long)c, 100.0 * c / eng,
+              100.0 * cum / eng, (unsigned long long)len_hist[K_PLA][n], (unsigned long long)len_hist[K_SEQUENCER][n],
+              (unsigned long long)len_hist[K_MILLICODE][n]);
+    }
+    fprintf(f, "    mean %.2f bytes; within a 4/6/8/10-byte window: %.2f%% / %.2f%% / %.2f%% / %.2f%%\n",
+            (double)bytes / eng, 100.0 * within[4] / eng, 100.0 * within[6] / eng, 100.0 * within[8] / eng,
+            100.0 * within[10] / eng);
+    fprintf(f, "    lengthened by a full-format index extension word: %llu (%.4f%%)\n", (unsigned long long)n_full_ext,
+            100.0 * n_full_ext / eng);
+  }
 
   static void print_top(FILE *f, const char *what, const std::map<uint16_t, per_op_t> &m) {
     if (m.empty()) return;
