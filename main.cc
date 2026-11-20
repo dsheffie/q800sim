@@ -43,7 +43,8 @@ static void usage() {
           "  --restore F           start from a checkpoint (same --ram; attach the\n"
           "                        F.scsiN disk images it saved)\n"
           "  --console-script F    drive the console: lines 'expect TEXT' / 'send TEXT'\n"
-          "                        (\\r \\n \\t \\e escapes) / 'wait N' (instructions)\n");
+          "                        (\\r \\n \\t \\e escapes) / 'wait N' (instructions) /\n"
+          "                        'quit' (end the run)\n");
   exit(1);
 }
 
@@ -237,6 +238,9 @@ int main(int argc, char **argv) {
       } else if (st.first == "wait") {
         if (!wait_until) wait_until = cpu.icnt + strtoull(st.second.c_str(), nullptr, 0);
         if (cpu.icnt >= wait_until) { wait_until = 0; script_pc++; }
+      } else if (st.first == "quit") {
+        fprintf(stderr, "[script %zu: quit at %llu]\n", script_pc + 1, (unsigned long long)cpu.icnt);
+        break;
       } else {
         script_pc++;
       }
