@@ -1,11 +1,12 @@
 /* 68040 FPU (68881 instruction set, all of it in "hardware", as qemu does, so
  * the 68040 floating-point software package is never entered).
  *
- * Registers hold 80-bit extended values. The arithmetic is done in host
- * double precision for now: results are exact for single- and
- * double-precision work, which is nearly all of what software does, but not
- * bit-exact for extended-precision intermediate values. (To do: SoftFloat
- * floatx80 for exact 68881 results.) The condition codes, quotient byte and
+ * Extended precision is done as double, as DEC's FX!32 did for the x87: not
+ * faithful to a 68040, but enough for nearly all software. Registers keep
+ * the 80-bit format, but every value in them is a double: the arithmetic is
+ * host double precision, and every load (FMOVE.X and FMOVEM.X included) is
+ * rounded to a double. Exact for single- and double-precision work, not for
+ * extended-precision intermediates. The condition codes, quotient byte and
  * the exception status/accrued bits are maintained; enabled FP exception
  * traps are not taken. */
 #include <cfenv>
@@ -413,8 +414,17 @@ static void fmovem_data(ctx_t &c, uint16_t ext) {
       wr(s, a + 4, 4, (uint32_t)(s.fp[r].m >> 32));
       wr(s, a + 8, 4, (uint32_t)s.fp[r].m);
     } else {
-      s.fp[r].se = (uint16_t)(rd(s, a, 4) >> 16);
-      s.fp[r].m = ((uint64_t)rd(s, a + 4, 4) << 32) | rd(s, a + 8, 4);
+      /* extended precision is double here (see the top of the file): the
+       * loaded value is rounded to a double, with the FPCR's rounding mode as
+       * FMOVE.X does, so no FP register ever holds more than a double. The
+       * FPSR is not touched (FMOVEM sets no exception bits). */
+      fpx_t x;
+      x.se = (uint16_t)(rd(s, a, 4) >> 16);
+      x.m = ((uint64_t)rd(s, a + 4, 4) << 32) | rd(s, a + 8, 4);
+      static const int modes[4] = {FE_TONEAREST, FE_TOWARDZERO, FE_DOWNWARD, FE_UPWARD};
+      std::fesetround(modes[(s.fpcr >> 4) & 3]);
+      s.fp[r] = from_d(to_d(x));
+      std::fesetround(FE_TONEAREST);
     }
     a += 12;
   }
