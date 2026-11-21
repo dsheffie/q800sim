@@ -20,7 +20,11 @@ else
 endif
 
 OPT = -O2 -g
-CXXFLAGS = -std=c++17 -Wall -Wextra $(OPT) $(UISA_FLAGS)
+# Berkeley SoftFloat-3 (the softfloat submodule): the FPU's arithmetic
+SF_BUILD = softfloat/build/Linux-x86_64-GCC
+SF_LIB = $(SF_BUILD)/softfloat.a
+SF_FLAGS = -Isoftfloat/source/include -DSOFTFLOAT_FAST_INT64 -DLITTLEENDIAN=1
+CXXFLAGS = -std=c++17 -Wall -Wextra $(OPT) $(UISA_FLAGS) $(SF_FLAGS)
 DEP = $(OBJ:.o=.d)
 EXE = q800sim
 
@@ -28,8 +32,11 @@ EXE = q800sim
 
 all: $(EXE)
 
-$(EXE): $(OBJ)
-	$(CXX) $(CXXFLAGS) $(OBJ) $(LIBS) -o $(EXE)
+$(EXE): $(OBJ) $(SF_LIB)
+	$(CXX) $(CXXFLAGS) $(OBJ) $(SF_LIB) $(LIBS) -o $(EXE)
+
+$(SF_LIB):
+	$(MAKE) -C $(SF_BUILD)
 
 %.o: %.cc
 	$(CXX) -MMD $(CXXFLAGS) -c $<
