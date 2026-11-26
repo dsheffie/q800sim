@@ -1163,19 +1163,37 @@ static void lineE(ctx_t &c) {
  * Line F: FPU, CINV/CPUSH, PFLUSH, PTEST, MOVE16
  * ------------------------------------------------------------------------- */
 
+/* MOVE16 (68040 UM section 1 note 7, M68000PRM MOVE16): the 16-byte line
+ * holding the source address to the line holding the destination address
+ * (the low 4 bits of both are ignored).  (Ax)+,(Ay)+ with Ax = Ay is MOVE16
+ * (Ax),(Ay)+: the line is copied over itself and the register is
+ * incremented once.  The postincrements follow the copy, so an access fault
+ * restarts the instruction with the registers untouched.  A fault reports a
+ * MOVE16 line transfer (SSW TT = 01, SIZE = line; RW set on the read side,
+ * clear on the write side) at the instruction's effective address for that
+ * side (FA, as the 68040's "initial address for the access"). */
+static void move16_copy(state_t &s, uint32_t src, uint32_t dst) {
+  uint32_t buf[4];
+  uint32_t side = src;
+  try {
+    for (int i = 0; i < 4; i++) buf[i] = rd(s, (src & ~15u) + 4 * i, 4);
+    side = dst;
+    for (int i = 0; i < 4; i++) wr(s, (dst & ~15u) + 4 * i, 4, buf[i]);
+  } catch (access_fault &f) {
+    f.ssw = (uint16_t)((f.ssw & ~0x0078u) | SSW_SIZE_LINE | SSW_TT_MOVE16);
+    f.addr = side;
+    throw;
+  }
+}
+
 static void move16(ctx_t &c) {
   state_t &s = c.s;
   uint16_t op = c.op;
-  uint32_t src, dst;
   if ((op & 0xfff8) == 0xf620) {         /* (Ax)+,(Ay)+ */
     uint16_t ext = fetch16(c);
     if (!(ext & 0x8000)) raise(c, VEC_LINE_F);
     int ax = op & 7, ay = (ext >> 12) & 7;
-    src = s.a[ax] & ~15u;
-    dst = s.a[ay] & ~15u;
-    uint32_t buf[4];
-    for (int i = 0; i < 4; i++) buf[i] = rd(s, src + 4 * i, 4);
-    for (int i = 0; i < 4; i++) wr(s, dst + 4 * i, 4, buf[i]);
+    move16_copy(s, s.a[ax], s.a[ay]);
     s.a[ax] += 16;
     if (ay != ax) s.a[ay] += 16;
     return;
@@ -1183,11 +1201,8 @@ static void move16(ctx_t &c) {
   uint32_t absa = fetch32(c);
   int ay = op & 7, k = (op >> 3) & 3;
   /* 0: (Ay)+,xxx  1: xxx,(Ay)+  2: (Ay),xxx  3: xxx,(Ay) */
-  if (k == 0 || k == 2) { src = s.a[ay]; dst = absa; } else { src = absa; dst = s.a[ay]; }
-  src &= ~15u; dst &= ~15u;
-  uint32_t buf[4];
-  for (int i = 0; i < 4; i++) buf[i] = rd(s, src + 4 * i, 4);
-  for (int i = 0; i < 4; i++) wr(s, dst + 4 * i, 4, buf[i]);
+  if (k == 0 || k == 2) move16_copy(s, s.a[ay], absa);
+  else move16_copy(s, absa, s.a[ay]);
   if (k < 2) s.a[ay] += 16;
 }
 
@@ -1206,7 +1221,7 @@ static void lineF(ctx_t &c) {
     s.mmusr = mmusr;
     return;
   }
-  if ((op & 0xffe0) == 0xf600) { move16(c); return; }
+  if ((op & 0xffe0) == 0xf600 || (op & 0xfff8) == 0xf620) { move16(c); return; }
   raise(c, VEC_LINE_F);
 }
 

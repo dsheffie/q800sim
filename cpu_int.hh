@@ -27,6 +27,7 @@ enum : uint16_t {
   SSW_CP = 0x8000, SSW_CU = 0x4000, SSW_CT = 0x2000, SSW_CM = 0x1000,
   SSW_MA = 0x0800, SSW_ATC = 0x0400, SSW_LK = 0x0200, SSW_RW = 0x0100,
   SSW_SIZE_L = 0x0000, SSW_SIZE_B = 0x0020, SSW_SIZE_W = 0x0040, SSW_SIZE_LINE = 0x0060,
+  SSW_TT_MOVE16 = 0x0008,   /* TT (4:3) = 01: a MOVE16 access */
 };
 
 /* function codes */
