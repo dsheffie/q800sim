@@ -2,7 +2,7 @@
 #include <capstone/capstone.h>
 #include "cpu_int.hh"
 
-std::string state_t::disasm(uint32_t addr) {
+std::string state_t::disasm(uint32_t addr, int *len) {
   static csh handle = 0;
   static bool init = false;
   if (!init) {
@@ -21,6 +21,7 @@ std::string state_t::disasm(uint32_t addr) {
   }
   cs_insn *insn;
   size_t cnt = cs_disasm(handle, buf, n, addr, 1, &insn);
+  if (len) *len = cnt ? (int)insn[0].size : 2;
   if (cnt == 0) return "(bad)";
   std::string r = std::string(insn[0].mnemonic) + " " + insn[0].op_str;
   cs_free(insn, cnt);

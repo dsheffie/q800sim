@@ -17,7 +17,7 @@ enum : uint8_t {
   CMD_SEL = 0x41, CMD_SELATN = 0x42, CMD_SELATNS = 0x43, CMD_ENSEL = 0x44, CMD_DISSEL = 0x45,
   STAT_DO = 0x00, STAT_DI = 0x01, STAT_CD = 0x02, STAT_ST = 0x03, STAT_MO = 0x06, STAT_MI = 0x07,
   STAT_PIO_MASK = 0x06, STAT_TC = 0x10, STAT_INT = 0x80,
-  BUSID_DID = 0x07, INTR_FC = 0x08, INTR_BS = 0x10, INTR_DC = 0x20, INTR_RST = 0x80,
+  BUSID_DID = 0x07, INTR_IL = 0x40, INTR_FC = 0x08, INTR_BS = 0x10, INTR_DC = 0x20, INTR_RST = 0x80,
   SEQ_0 = 0x0, SEQ_MO = 0x1, SEQ_CD = 0x4, CFG1_RESREPT = 0x40, TCHI_FAS100A = 0x4
 };
 static const uint32_t ESP_FIFO_SZ = 16, ESP_CMDFIFO_SZ = 32;
@@ -68,13 +68,20 @@ int esp_t::select() {
   fifo.clear();
   if (!scsi[target]) {                    /* selection timeout */
     cur_tgt = -1;
+    connected = false;
     rregs[ESP_RSTAT] = 0;
     rregs[ESP_RINTR] = INTR_DC;
     rregs[ESP_RSEQ] = SEQ_0;
-    raise_irq();
+    if (sel_timeout_model && now) {
+      uint32_t stimreg = wregs[ESP_RINTR] ? wregs[ESP_RINTR] : 0x100, ccf = (wregs[ESP_WCCF] & 7) ? (wregs[ESP_WCCF] & 7) : 8;
+      sel_due = now() + (uint64_t)stimreg * 8192 * ccf * 40;
+    } else {
+      raise_irq();
+    }
     return -1;
   }
   cur_tgt = (int32_t)target;
+  connected = true;
   identified = false;
   rregs[ESP_RINTR] |= INTR_FC;
   rregs[ESP_RSEQ] = SEQ_CD;
@@ -447,6 +454,8 @@ void esp_t::hard_reset() {
 }
 
 void esp_t::soft_reset() {
+  sel_due = UINT64_MAX;
+  connected = false;
   irq = false;
   if (irq_out) irq_out(false);
   lower_drq();
@@ -454,6 +463,7 @@ void esp_t::soft_reset() {
 }
 
 void esp_t::bus_reset() {
+  connected = false;
   for (scsi_dev_t *d : scsi)
     if (d) d->reset();
 }
@@ -516,6 +526,14 @@ void esp_t::write(uint32_t reg, uint8_t v) {
       } else {
         dma = false;
       }
+      if (sel_timeout_model && !connected) {
+        uint8_t c = v & CMD_CMD;
+        if (c == CMD_TI || c == CMD_ICCS || c == CMD_MSGACC || c == CMD_PAD || c == CMD_SATN || c == CMD_RSTATN) {
+          rregs[ESP_RINTR] |= INTR_IL;
+          raise_irq();
+          break;
+        }
+      }
       switch (v & CMD_CMD) {
         case CMD_NOP: break;
         case CMD_FLUSH: fifo.clear(); break;
@@ -534,6 +552,7 @@ void esp_t::write(uint32_t reg, uint8_t v) {
           rregs[ESP_RSTAT] |= STAT_MI;
           break;
         case CMD_MSGACC:
+          connected = false;
           rregs[ESP_RINTR] |= INTR_DC;
           rregs[ESP_RSEQ] = 0;
           rregs[ESP_RFLAGS] = 0;

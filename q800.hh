@@ -4,6 +4,8 @@
 #include <string>
 #include <vector>
 #include "cpu.hh"
+#include "dafb.hh"
+#include "asc.hh"
 #include "escc.hh"
 #include "esp.hh"
 #include "net.hh"
@@ -49,6 +51,8 @@ public:
     uint64_t now = now_ns(), ev = via1.next_event_ns(), e2 = via2.next_event_ns();
     if (e2 < ev) ev = e2;
     if (sonic.next_event_ns() < ev) ev = sonic.next_event_ns();
+    if (dafb.next_event_ns() < ev) ev = dafb.next_event_ns();
+    if (esp.next_event_ns() < ev) ev = esp.next_event_ns();
     if (net) {
       /* let host traffic in before skipping ahead, so that idle skipping
        * runs guest time no faster than about 16 ms per host ms */
@@ -70,7 +74,18 @@ public:
   static constexpr uint32_t VRAM_BASE = 0xf9000000, VRAM_SIZE = 0x400000, DAFB_BASE = 0xf9800000;
   static constexpr uint32_t FB_OFFSET = 0xe00, FB_WIDTH = 800, FB_HEIGHT = 600, FB_STRIDE = 0x340;
   std::vector<uint8_t> vram = std::vector<uint8_t>(VRAM_SIZE);
-  uint32_t dafb[0x400] = {0};
+  dafb_t dafb;
+  /* the sound chip (--asc), and its interrupt line's last level (VIA2 CB1 is edge-triggered) */
+  asc_t asc;
+  bool asc_irq_prev = false;
+  /* DJMEMC (I/O +0xe000): the memory controller's configuration registers,
+   * a register file as qemu's hw/misc/djmemc.c. The ROM writes the bank
+   * layout and TOP while sizing memory; A/UX reads TOP (+0x2c) for the RAM
+   * size, and with 0 there it sizes no page-table pool and crashes. */
+  uint8_t djmemc[0x40] = {0};
+  /* Q8_SCREENSHOT=P: at exit, VRAM to P.vram, the colour table and the DAFB
+   * registers to P.dafb (tools/macshot.py renders them) */
+  bool screenshot(const std::string &path);
   bool fake_rom = false;
   escc_t scc;
   esp_t esp;

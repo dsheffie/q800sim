@@ -12,6 +12,7 @@
 #include "q800.hh"
 #include "uisa_mode.hh"
 #include "cpu_int.hh"
+void mix_report(FILE *f);
 
 static void usage() {
   fprintf(stderr,
@@ -27,6 +28,14 @@ static void usage() {
           "  --ns-per-insn N    virtual time per instruction (default 40)\n"
           "  --rtc SECS         RTC seconds since 1904 (default: host time)\n"
           "  --quiet-buserr     don't log bus errors\n"
+          "  --adb              a keyboard and mouse on ADB (A/UX needs them for\n"
+          "                     its console)\n"
+          "  --asc              the Apple Sound Chip (EASC): FIFOs that drain at\n"
+          "                     22257 Hz with their interrupts, no audio output\n"
+          "  --adb-script F     with --adb: input at instruction counts, lines\n"
+          "                     'ICNT move X Y' (head the cursor there), 'ICNT down',\n"
+          "                     'ICNT up', 'ICNT key HEX' (an ADB keycode; | 0x80 =\n"
+          "                     release), 'ICNT shot PATH' (Q8_SCREENSHOT-style dump)\n"
           "  --net              Ethernet through user-mode NAT (libslirp): DHCP,\n"
           "                     DNS and outbound connections from the guest\n"
           "  --exc-log FILE     log every exception and interrupt\n"
@@ -49,12 +58,12 @@ static void usage() {
 }
 
 int main(int argc, char **argv) {
-  std::string kernel, initrd, append, rom, trace_path, exc_path, script_path, restore, ckpt_out = "ckpt.q8";
+  std::string adb_script, kernel, initrd, append, rom, trace_path, exc_path, script_path, restore, ckpt_out = "ckpt.q8";
   std::vector<uint64_t> ckpt_at;
   uint32_t ram_mb = 128;
   uint64_t max_insns = UINT64_MAX, trace_from = 0, ns_per_insn = 40;
   uint32_t rtc = (uint32_t)time(nullptr) + 2082844800u;   /* 1904 epoch */
-  bool quiet_berr = false, net = false, use_uisa = false, uisa_check = false, uisa_stop = false;
+  bool quiet_berr = false, adb = false, asc = false, net = false, use_uisa = false, uisa_check = false, uisa_stop = false;
   std::vector<std::pair<std::string, bool>> scsi;
   for (int i = 1; i < argc; i++) {
     std::string a = argv[i];
@@ -70,6 +79,9 @@ int main(int argc, char **argv) {
     else if (a == "--ns-per-insn") ns_per_insn = strtoull(next().c_str(), nullptr, 0);
     else if (a == "--rtc") rtc = (uint32_t)strtoul(next().c_str(), nullptr, 0);
     else if (a == "--quiet-buserr") quiet_berr = true;
+    else if (a == "--adb") adb = true;
+    else if (a == "--asc") asc = true;
+    else if (a == "--adb-script") adb_script = next();
     else if (a == "--net") net = true;
     else if (a == "--engine") {
       std::string e = next();
@@ -96,6 +108,9 @@ int main(int argc, char **argv) {
   q800_t m(&cpu, ram_mb, rtc);
   m.ns_per_insn = ns_per_insn;
   m.trace_unmapped = !quiet_berr;
+  m.via1.adb_devices = adb;
+  m.asc.s.on = asc;
+  m.asc.reset();
   if (net) m.enable_net();
   cpu.bus = &m;
   if (!rom.empty() && !m.load_rom(rom)) { fprintf(stderr, "can't load ROM %s\n", rom.c_str()); return 1; }
@@ -121,6 +136,18 @@ int main(int argc, char **argv) {
     cpu.reset();
   }
   cpu.ldstats = getenv("Q8_LDSTATS") != nullptr;
+  if (const char *ds = getenv("Q8_DIS")) {     /* debugging: Q8_DIS=ADDR,N disassembles N instructions */
+    uint32_t at = (uint32_t)strtoul(ds, nullptr, 16);
+    const char *c = strchr(ds, ',');
+    int n = c ? atoi(c + 1) : 32;
+    for (int k = 0; k < n; k++) {
+      int len;
+      std::string t = cpu.disasm(at, &len);
+      printf("%08x: %s\n", at, t.c_str());
+      at += (uint32_t)len;
+    }
+    return 0;
+  }
   uisa_mode_t *engine = nullptr;
   if (uisa_check && !use_uisa) { fprintf(stderr, "--uisa-check needs --engine uisa\n"); return 1; }
   if (use_uisa) {
@@ -165,6 +192,26 @@ int main(int argc, char **argv) {
     fclose(f);
   }
   size_t script_pc = 0;
+  /* --adb-script: (icnt, op, args), in file order */
+  struct adb_ev_t { uint64_t at; std::string op; int x, y; std::string path; };
+  std::vector<adb_ev_t> adb_evs;
+  if (!adb_script.empty()) {
+    FILE *f = fopen(adb_script.c_str(), "r");
+    if (!f) { perror(adb_script.c_str()); return 1; }
+    char line[1024];
+    while (fgets(line, sizeof line, f)) {
+      char op[32] = "", p[900] = "";
+      unsigned long long at;
+      if (line[0] == '#' || sscanf(line, "%llu %31s %899[^\n]", &at, op, p) < 2) continue;
+      adb_ev_t e{at, op, 0, 0, p};
+      if (e.op == "move") sscanf(p, "%d %d", &e.x, &e.y);
+      else if (e.op == "key") e.x = (int)strtol(p, nullptr, 16);
+      else if (e.op != "down" && e.op != "up" && e.op != "shot") { fprintf(stderr, "%s: unknown op %s\n", adb_script.c_str(), op); return 1; }
+      adb_evs.push_back(e);
+    }
+    fclose(f);
+  }
+  size_t adb_pc = 0;
   std::string seen, seen_on;
   std::deque<std::pair<uint64_t, std::string>> rule_sends;
   uint64_t wait_until = 0;
@@ -193,10 +240,42 @@ int main(int argc, char **argv) {
   for (auto &r : rules) rule_max = std::max(rule_max, r.first.size());
   fcntl(0, F_SETFL, fcntl(0, F_GETFL) | O_NONBLOCK);
   bool guest_reset = false;
+  /* Q8_PCSAMPLE=N: print the PC every N instructions (where is a ROM boot?) */
+  uint64_t pc_sample = getenv("Q8_PCSAMPLE") ? strtoull(getenv("Q8_PCSAMPLE"), nullptr, 0) : 0;
+  /* Q8_REGSAT=PC[,N]: print the registers the first N (default 4) times PC is reached */
+  uint32_t regs_at = getenv("Q8_REGSAT") ? (uint32_t)strtoul(getenv("Q8_REGSAT"), nullptr, 16) : 1;
+  int regs_left = getenv("Q8_REGSAT") && strchr(getenv("Q8_REGSAT"), ',') ? atoi(strchr(getenv("Q8_REGSAT"), ',') + 1) : 4;
   while (cpu.icnt < max_insns && !cpu.halted && !m.powered_off()) {
     /* direct boot has no ROM: Linux's reboot jumps to the ROM reset entry */
     if (m.fake_rom && (cpu.pc & 0xfff00000) == 0x40800000) { guest_reset = true; break; }
     if (trace && cpu.icnt == trace_from) cpu.trace = trace;
+    if (cpu.pc == regs_at && regs_left > 0) {
+      regs_left--;
+      fprintf(stderr, "regsat %llu pc %08x sr %04x\n", (unsigned long long)cpu.icnt, cpu.pc, cpu.sr);
+      for (int r = 0; r < 8; r++) fprintf(stderr, " d%d=%08x", r, cpu.d[r]);
+      fprintf(stderr, "\n");
+      for (int r = 0; r < 8; r++) fprintf(stderr, " a%d=%08x", r, cpu.a[r]);
+      fprintf(stderr, "\n");
+    }
+    if (pc_sample && cpu.icnt % pc_sample == 0)
+    {
+      fprintf(stderr, "pcsample %llu pc %08x sr %04x\n", (unsigned long long)cpu.icnt, cpu.pc, cpu.sr);
+      if (getenv("Q8_PCREGS")) {
+        for (int r = 0; r < 8; r++) fprintf(stderr, " d%d=%08x", r, cpu.d[r]);
+        fprintf(stderr, "\n");
+        for (int r = 0; r < 8; r++) fprintf(stderr, " a%d=%08x", r, cpu.a[r]);
+        fprintf(stderr, "\n");
+      }
+    }
+    while (adb_pc < adb_evs.size() && cpu.icnt >= adb_evs[adb_pc].at) {
+      adb_ev_t &e = adb_evs[adb_pc++];
+      if (e.op == "move") { m.via1.mouse_seek = true; m.via1.mouse_tx = e.x; m.via1.mouse_ty = e.y; }
+      else if (e.op == "down") m.via1.mouse_btn = true;
+      else if (e.op == "up") m.via1.mouse_btn = false;
+      else if (e.op == "key") m.via1.key_push((uint8_t)e.x);
+      else if (e.op == "shot") m.screenshot(e.path);
+      fprintf(stderr, "adb-script %llu %s\n", (unsigned long long)cpu.icnt, e.op.c_str());
+    }
     if (cpu.icnt >= next_ckpt) {
       next_ckpt = UINT64_MAX;
       for (uint64_t &at : ckpt_at) {
@@ -321,6 +400,8 @@ int main(int argc, char **argv) {
     m.read(pa & ~3u, 4, v);
     fprintf(stderr, "peek %08x -> %s pa %08x mmusr %08x word %08x\n", va, ok ? "ok" : "FAULT", pa, mmusr, v);
   }
+  if (const char *ss = getenv("Q8_SCREENSHOT")) m.screenshot(ss);
+  mix_report(stderr);
   if (trace) fclose(trace);
   return cpu.halted ? 2 : 0;
 }

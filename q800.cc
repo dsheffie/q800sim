@@ -16,8 +16,10 @@ static const uint32_t MACHINE_ID_ADDR = 0x5ffffffc, MACHINE_ID = 0xa55a2bad;
 q800_t::q800_t(state_t *c, uint32_t ram_mb, uint32_t rtc_seconds)
     : cpu(c), ram_size(ram_mb << 20), via1(rtc_seconds) {
   ram = (uint8_t *)calloc(ram_size, 1);
+  via1.lowmem = ram;
   esp.irq_out = [this](bool v) { via2.set_scsi_irq(v); };
   esp.drq_out = [this](bool v) { via2.set_scsi_drq(v); };
+  esp.now = [this]() { return now_ns(); };
   sonic.dma = [this](uint32_t pa, void *buf, uint32_t len, bool to_mem) {
     uint8_t *b = (uint8_t *)buf;
     for (uint32_t i = 0; i < len; i++, pa++) {
@@ -52,6 +54,10 @@ void q800_t::be_put32(uint32_t pa, uint32_t v) { put_be(ram + pa, 4, v); }
 
 /* Q8_IOLOG=1: report the first access to each unmodeled I/O byte offset */
 static bool iolog = getenv("Q8_IOLOG") != nullptr;
+/* Q8_VIALOG=1: every VIA1 register access */
+static bool vialog = getenv("Q8_VIALOG") != nullptr;
+/* Q8_ESPLOG=1: every ESP register access (not the pseudo-DMA window) */
+static bool esplog = getenv("Q8_ESPLOG") != nullptr;
 static void log_unmodeled(const char *what, uint32_t off, uint32_t v, uint32_t pc, uint64_t icnt) {
   static std::set<uint32_t> seen;
   if (iolog && seen.insert(off).second)
@@ -61,6 +67,18 @@ static void log_unmodeled(const char *what, uint32_t off, uint32_t v, uint32_t p
 /* byte-wide devices: compose wider accesses from byte accesses */
 bool q800_t::io_read(uint32_t off, int size, uint32_t &v) {
   irq_dirty = true;
+  if (off >= 0xe000 && off < 0xe040 && (off & 0x3f) + size <= 0x40) {
+    uint32_t r = 0;
+    for (int i = 0; i < size; i++) r = (r << 8) | djmemc[(off & 0x3f) + i];
+    v = r;
+    return true;
+  }
+  if (off >= 0x14000 && off < 0x16000 && asc.s.on) {   /* ASC: byte registers and FIFOs */
+    uint32_t r = 0;
+    for (int i = 0; i < size; i++) r = (r << 8) | asc.read(off - 0x14000 + i, now_ns());
+    v = r;
+    return true;
+  }
   if (off >= 0x10100 && off < 0x10200) { v = esp.pdma_read(size); return true; }   /* ESP pseudo-DMA */
   if (off >= 0xa000 && off < 0xa100) {     /* SONIC: 16-bit registers in the low half of longwords */
     uint32_t r = sonic.read((off >> 2) & 0x3f);
@@ -85,11 +103,19 @@ bool q800_t::io_read(uint32_t off, int size, uint32_t &v) {
     return true;
   }
   uint64_t now = now_ns();
-  if (off < 0x2000) { v = via1.read(off, now); return true; }
+  if (off < 0x2000) {
+    v = via1.read(off, now);
+    if (vialog) fprintf(stderr, "via1 rd r%x = %02x pc %08x icnt %llu\n", (off >> 9) & 15, v, cpu->pc, (unsigned long long)cpu->icnt);
+    return true;
+  }
   if (off < 0x4000) { v = via2.read(off - 0x2000, now); return true; }
   if (off >= 0xc000 && off < 0xc008) { v = scc.read(off - 0xc000); return true; }
   if (off >= 0xc020 && off < 0xc028) { v = scc.read(off - 0xc020); return true; }
-  if (off >= 0x10000 && off < 0x10100) { v = esp.read((off >> 4) & 15); return true; }
+  if (off >= 0x10000 && off < 0x10100) {
+    v = esp.read((off >> 4) & 15);
+    if (esplog) fprintf(stderr, "esp rd r%x = %02x pc %08x icnt %llu\n", (off >> 4) & 15, v, cpu->pc, (unsigned long long)cpu->icnt);
+    return true;
+  }
   /* SONIC, ASC, SWIM, DJMEMC, IOSB: not modeled yet */
   v = 0;
   log_unmodeled("read", off, v, cpu->pc, cpu->icnt);
@@ -98,6 +124,14 @@ bool q800_t::io_read(uint32_t off, int size, uint32_t &v) {
 
 bool q800_t::io_write(uint32_t off, int size, uint32_t v) {
   irq_dirty = true;
+  if (off >= 0xe000 && off < 0xe040 && (off & 0x3f) + size <= 0x40) {
+    for (int i = 0; i < size; i++) djmemc[(off & 0x3f) + i] = (uint8_t)(v >> (8 * (size - 1 - i)));
+    return true;
+  }
+  if (off >= 0x14000 && off < 0x16000 && asc.s.on) {
+    for (int i = 0; i < size; i++) asc.write(off - 0x14000 + i, (uint8_t)(v >> (8 * (size - 1 - i))), now_ns());
+    return true;
+  }
   if (off >= 0x10100 && off < 0x10200) { esp.pdma_write(size, v); return true; }
   if (off >= 0xa000 && off < 0xa100) {
     if (size == 4 || (size == 2 && (off & 2))) sonic.write((off >> 2) & 0x3f, (uint16_t)v);
@@ -110,11 +144,19 @@ bool q800_t::io_write(uint32_t off, int size, uint32_t v) {
     return true;
   }
   uint64_t now = now_ns();
-  if (off < 0x2000) { via1.write(off, (uint8_t)v, now); return true; }
+  if (off < 0x2000) {
+    if (vialog) fprintf(stderr, "via1 wr r%x = %02x pc %08x icnt %llu\n", (off >> 9) & 15, v, cpu->pc, (unsigned long long)cpu->icnt);
+    via1.write(off, (uint8_t)v, now);
+    return true;
+  }
   if (off < 0x4000) { via2.write(off - 0x2000, (uint8_t)v, now); return true; }
   if (off >= 0xc000 && off < 0xc008) { scc.write(off - 0xc000, (uint8_t)v); return true; }
   if (off >= 0xc020 && off < 0xc028) { scc.write(off - 0xc020, (uint8_t)v); return true; }
-  if (off >= 0x10000 && off < 0x10100) { esp.write((off >> 4) & 15, (uint8_t)v); return true; }
+  if (off >= 0x10000 && off < 0x10100) {
+    if (esplog) fprintf(stderr, "esp wr r%x = %02x pc %08x icnt %llu\n", (off >> 4) & 15, v, cpu->pc, (unsigned long long)cpu->icnt);
+    esp.write((off >> 4) & 15, (uint8_t)v);
+    return true;
+  }
   log_unmodeled("write", off, v, cpu->pc, cpu->icnt);
   return true;
 }
@@ -133,7 +175,7 @@ bool q800_t::read(uint32_t pa, int size, uint32_t &v) {
   if (pa >= IO_BASE && pa < IO_END) return io_read(pa & (IO_SLICE - 1), size, v);
   if (pa == MACHINE_ID_ADDR && size == 4) { v = MACHINE_ID; return true; }
   if (pa >= VRAM_BASE && pa + size <= VRAM_BASE + VRAM_SIZE) { v = be(vram.data() + (pa - VRAM_BASE), size); return true; }
-  if (pa >= DAFB_BASE && pa < DAFB_BASE + 0x1000) { v = dafb[(pa - DAFB_BASE) >> 2]; return true; }
+  if (pa >= DAFB_BASE && pa < DAFB_BASE + 0x1000) { v = dafb.read(pa - DAFB_BASE, size); return true; }
   if (trace_unmapped) fprintf(stderr, "bus error: read %d at %08x (pc %08x)\n", size, pa, cpu->pc);
   return false;
 }
@@ -152,9 +194,22 @@ bool q800_t::write(uint32_t pa, int size, uint32_t v) {
   if (pa >= IO_BASE && pa < IO_END) return io_write(pa & (IO_SLICE - 1), size, v);
   if (pa == MACHINE_ID_ADDR) return true;
   if (pa >= VRAM_BASE && pa + size <= VRAM_BASE + VRAM_SIZE) { put_be(vram.data() + (pa - VRAM_BASE), size, v); return true; }
-  if (pa >= DAFB_BASE && pa < DAFB_BASE + 0x1000) { dafb[(pa - DAFB_BASE) >> 2] = v; return true; }
+  if (pa >= DAFB_BASE && pa < DAFB_BASE + 0x1000) { dafb.write(pa - DAFB_BASE, size, v); irq_dirty = true; return true; }
   if (trace_unmapped) fprintf(stderr, "bus error: write %d at %08x (pc %08x)\n", size, pa, cpu->pc);
   return false;
+}
+
+bool q800_t::screenshot(const std::string &path) {
+  FILE *f = fopen((path + ".vram").c_str(), "wb");
+  if (!f) return false;
+  fwrite(vram.data(), 1, vram.size(), f);
+  fclose(f);
+  f = fopen((path + ".dafb").c_str(), "wb");
+  if (!f) return false;
+  fwrite(dafb.lut, 1, sizeof dafb.lut, f);
+  fwrite(dafb.regs, 1, sizeof dafb.regs, f);
+  fclose(f);
+  return true;
 }
 
 void q800_t::enable_net() {
@@ -183,6 +238,9 @@ int q800_t::irq_level() {
   ev = std::min(ev, via1.next_event_ns());
   ev = std::min(ev, via2.next_event_ns());
   ev = std::min(ev, sonic.next_event_ns());
+  ev = std::min(ev, dafb.next_event_ns());
+  ev = std::min(ev, esp.next_event_ns());
+  ev = std::min(ev, asc.next_event_ns());
   irq_recheck_ns = ev;
   return irq_cached;
 }
@@ -200,15 +258,25 @@ int q800_t::irq_compute(uint64_t now) {
   sonic.tick(now);
   if (net) service_net(now);
   bool en = sonic.irq();
+  dafb.tick(now);
+  esp.tick(now);
+  asc.tick(now);
+  bool as = asc.s.irq;
+  via2.set_nubus(6, dafb.irq());          /* internal video: VIA2 in either table */
   if (!via1.auxmode()) {                  /* A/UX table */
     via2.set_nubus(0, false);
+    v2 = via2.update(now);
+    asc_irq_prev = as;
     if (v1) return 6;
+    if (as) return 5;
     if (sc) return 4;
     if (en) return 3;
     if (v2) return 2;
     return 0;
   }
   via2.set_nubus(0, en);                  /* classic table: SONIC on NuBus slot 9 */
+  if (as && !asc_irq_prev) via2.set_flag(0x10);   /* ASC: VIA2 CB1, on the rising edge */
+  asc_irq_prev = as;
   v2 = via2.update(now);
   if (sc) return 4;
   if (v2) return 2;
@@ -225,6 +293,8 @@ bool q800_t::load_rom(const std::string &path) {
    * seeded from the ROM's first two longwords */
   be_put32(0, be(rom.data(), 4));
   be_put32(4, ROM_BASE + be(rom.data() + 4, 4));
+  via1.rom_reset();
+  esp.sel_timeout_model = true;
   return true;
 }
 
@@ -331,7 +401,10 @@ bool q800_t::load_linux(const std::string &kernel, const std::string &initrd, co
 #include <copyfile.h>
 #include "ckpt.hh"
 
-static const uint32_t CKPT_MAGIC = 0x51383032;   /* "Q802": adds the SONIC */
+static const uint32_t CKPT_MAGIC = 0x51383035;   /* "Q805": the ASC */
+static const uint32_t CKPT_MAGIC_V4 = 0x51383034; /* "Q804": DJMEMC, ADB devices */
+static const uint32_t CKPT_MAGIC_V3 = 0x51383033; /* "Q803": the DAFB model */
+static const uint32_t CKPT_MAGIC_V2 = 0x51383032; /* "Q802": adds the SONIC */
 static const uint32_t CKPT_MAGIC_V1 = 0x51383031; /* "Q801" */
 
 template <class A> static void ckpt_machine(A &x, q800_t &m, uint32_t magic) {
@@ -341,7 +414,8 @@ template <class A> static void ckpt_machine(A &x, q800_t &m, uint32_t magic) {
   if (rs != m.ram_size) throw std::runtime_error("RAM size differs from --ram");
   x.raw(m.ram, m.ram_size);
   x.io(m.vram);
-  x.io(m.dafb);
+  if (magic == CKPT_MAGIC || magic == CKPT_MAGIC_V4 || magic == CKPT_MAGIC_V3) { m.dafb.ckpt(x); x.io(m.via1.adb_byte_ns); x.io(m.via1.adb_sr_due); x.io(m.esp.sel_timeout_model); x.io(m.esp.sel_due); x.io(m.esp.connected); }
+  else x.io(m.dafb.regs);
   x.io(m.rom);
   x.io(m.fake_rom);
   x.io(m.idle);
@@ -351,6 +425,8 @@ template <class A> static void ckpt_machine(A &x, q800_t &m, uint32_t magic) {
   m.via2.ckpt(x);
   m.esp.ckpt(x);
   if (magic != CKPT_MAGIC_V1) m.sonic.ckpt(x);
+  if (magic == CKPT_MAGIC || magic == CKPT_MAGIC_V4) { x.io(m.djmemc); m.via1.ckpt_adb(x); }
+  if (magic == CKPT_MAGIC) { x.io(m.asc.s); x.io(m.asc_irq_prev); }
 }
 
 bool q800_t::save_checkpoint(const std::string &path) {
@@ -385,7 +461,7 @@ bool q800_t::restore_checkpoint(const std::string &path) {
     ckpt_in x(f);
     uint32_t magic;
     x.io(magic);
-    if (magic != CKPT_MAGIC && magic != CKPT_MAGIC_V1) throw std::runtime_error("not a q800sim checkpoint");
+    if (magic != CKPT_MAGIC && magic != CKPT_MAGIC_V4 && magic != CKPT_MAGIC_V3 && magic != CKPT_MAGIC_V2 && magic != CKPT_MAGIC_V1) throw std::runtime_error("not a q800sim checkpoint");
     ckpt_machine(x, *this, magic);
   } catch (std::exception &e) {
     fprintf(stderr, "%s: %s\n", path.c_str(), e.what());

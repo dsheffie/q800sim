@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <vector>
 /* 68040 ISS: memory access through the MMU, exception processing, interrupts
  * and the per-instruction step. The instructions are in ops.cc and fpu.cc. */
 #include <cstdlib>
@@ -303,6 +305,72 @@ void state_t::reset() {
   pc = mem_read(*this, 4, 4, FC_SPROG);
 }
 
+/* Q8_MIX=1: the instruction mix (classes of interest for the uisa core), by
+ * opword, printed at exit by mix_report() */
+static bool mix_on = getenv("Q8_MIX") != nullptr;
+enum { MX_ALL, MX_ROM, MX_USER, MX_LINEA, MX_LINEF_FPU, MX_FSAVE_FRESTORE, MX_MOVE16, MX_CINV_CPUSH, MX_PFLUSH,
+       MX_PTEST, MX_LINEF_OTHER, MX_MOVEC, MX_RTE, MX_STOP, MX_TRAP, MX_MOVEM, MX_BITFIELD, MX_CAS, MX_CAS2,
+       MX_MOVES, MX_MULL_DIVL, MX_MOVEP, MX_CHK2_CMP2, MX_PACK_UNPK, MX_BCC_L, MX_TAS, MX_SR_MOVES, MX_RESET, MX_N };
+static const char *const mix_name[MX_N] = {"instructions", "fetched from ROM (pc 0x408xxxxx / 0x400xxxxx)", "user mode",
+  "line A (A-traps)", "FPU (cpid 1 general/branch/move)", "FSAVE / FRESTORE", "MOVE16", "CINV / CPUSH", "PFLUSH", "PTEST",
+  "other line F", "MOVEC", "RTE", "STOP", "TRAP #n", "MOVEM", "bit field", "CAS", "CAS2", "MOVES", "MULx.L / DIVx.L",
+  "MOVEP", "CHK2 / CMP2", "PACK / UNPK", "Bcc/BRA/BSR .L", "TAS", "MOVE to/from SR / CCR", "RESET"};
+static uint64_t mix_n[MX_N];
+static uint64_t atrap_n[0x1000];
+static void mix_count(uint32_t pc, uint16_t op, bool user) {
+  mix_n[MX_ALL]++;
+  if ((pc & 0xfff00000) == 0x40800000 || (pc & 0xfff00000) == 0x40000000) mix_n[MX_ROM]++;
+  if (user) mix_n[MX_USER]++;
+  int k = -1;
+  switch (op >> 12) {
+    case 0xa: k = MX_LINEA; atrap_n[op & 0xfff]++; break;
+    case 0xf:
+      if ((op & 0xff80) == 0xf300) k = MX_FSAVE_FRESTORE;
+      else if ((op & 0xfe00) == 0xf200) k = MX_LINEF_FPU;
+      else if ((op & 0xffc0) == 0xf600) k = MX_MOVE16;
+      else if ((op & 0xff00) == 0xf400) k = MX_CINV_CPUSH;
+      else if ((op & 0xffe0) == 0xf500) k = MX_PFLUSH;
+      else if ((op & 0xffd8) == 0xf548) k = MX_PTEST;
+      else k = MX_LINEF_OTHER;
+      break;
+    case 0x4:
+      if (op == 0x4e7a || op == 0x4e7b) k = MX_MOVEC;
+      else if (op == 0x4e73) k = MX_RTE;
+      else if (op == 0x4e72) k = MX_STOP;
+      else if (op == 0x4e70) k = MX_RESET;
+      else if ((op & 0xfff0) == 0x4e40) k = MX_TRAP;
+      else if ((op & 0xfb80) == 0x4880 && (op & 0x38) != 0) k = MX_MOVEM;
+      else if ((op & 0xff80) == 0x4c00) k = MX_MULL_DIVL;
+      else if ((op & 0xffc0) == 0x4ac0 && op != 0x4afc) k = MX_TAS;
+      else if ((op & 0xffc0) == 0x40c0 || (op & 0xffc0) == 0x46c0 || (op & 0xffc0) == 0x44c0 || (op & 0xffc0) == 0x42c0) k = MX_SR_MOVES;
+      break;
+    case 0xe: if ((op & 0xf8c0) == 0xe8c0) k = MX_BITFIELD; break;
+    case 0x0:
+      if (op == 0x0cfc || op == 0x0efc) k = MX_CAS2;
+      else if ((op & 0xf9c0) == 0x08c0 && (op & 0x0600)) k = MX_CAS;
+      else if ((op & 0xff00) == 0x0e00) k = MX_MOVES;
+      else if ((op & 0xf138) == 0x0108) k = MX_MOVEP;
+      else if ((op & 0xf9c0) == 0x00c0) k = MX_CHK2_CMP2;
+      break;
+    case 0x8: if ((op & 0xf1f0) == 0x8140 || (op & 0xf1f0) == 0x8180) k = MX_PACK_UNPK; break;
+    case 0x6: if ((op & 0xff) == 0xff) k = MX_BCC_L; break;
+  }
+  if (k >= 0) mix_n[k]++;
+}
+void mix_report(FILE *f) {
+  if (!mix_on) return;
+  fprintf(f, "instruction mix (Q8_MIX):\n");
+  for (int k = 0; k < MX_N; k++)
+    fprintf(f, "  %-48s %14llu  %9.4f%%\n", mix_name[k], (unsigned long long)mix_n[k],
+            100.0 * (double)mix_n[k] / (double)(mix_n[MX_ALL] ? mix_n[MX_ALL] : 1));
+  std::vector<std::pair<uint64_t, int>> t;
+  for (int i = 0; i < 0x1000; i++) if (atrap_n[i]) t.push_back({atrap_n[i], i});
+  std::sort(t.rbegin(), t.rend());
+  fprintf(f, "  distinct A-traps %zu; top:", t.size());
+  for (size_t i = 0; i < t.size() && i < 16; i++) fprintf(f, " A%03x:%llu", t[i].second, (unsigned long long)t[i].first);
+  fprintf(f, "\n");
+}
+
 void state_t::step() {
   if (halted || service_interrupt() || stopped) return;
   exec_one();
@@ -343,6 +411,7 @@ void state_t::exec_one() {
   bool tracing = sr & SR_T1;
   try {
     c.op = fetch16(c);
+    if (mix_on) mix_count(c.ipc, c.op, !(sr & SR_S));
     if ((c.op >> 12) == 0xf) { memcpy(fsnap, fb, fsz); fsaved = true; }
     if (trace) fprintf(trace, "%08x: %04x  %s\n", c.ipc, c.op, disasm(c.ipc).c_str());
     exec_insn(c);

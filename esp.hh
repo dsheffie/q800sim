@@ -22,6 +22,20 @@ public:
   uint32_t pdma_read(int size);
   void pdma_write(int size, uint32_t v);
   bool irq = false, drq = false;
+  /* selection timeout: the time the chip spends selecting an absent target
+   * before its disconnect interrupt (timeout register x 8192 x CCF clocks of
+   * 40 ns); 0 = interrupt at once (the direct Linux boot). now() is the
+   * machine's virtual time. */
+  bool sel_timeout_model = false;
+  std::function<uint64_t()> now;
+  uint64_t sel_due = UINT64_MAX;
+  /* connected to a target (initiator state): from a successful selection to
+   * the disconnect after MESSAGE ACCEPTED. With sel_timeout_model, initiator
+   * commands while disconnected raise an illegal-command interrupt, as the
+   * chip does (Mac OS's SCSIComplete after a failed select depends on it). */
+  bool connected = false;
+  void tick(uint64_t t) { if (t >= sel_due) { sel_due = UINT64_MAX; raise_irq(); } }
+  uint64_t next_event_ns() const { return sel_due; }
   template <class A> void ckpt(A &x) {
     x.io(rregs); x.io(wregs); x.io(fifo); x.io(cmdfifo); x.io(tchi_written); x.io(ti_size); x.io(status);
     x.io(dma); x.io(do_cmd); x.io(data_in_ready); x.io(ti_cmd); x.io(cmdfifo_cdb_offset); x.io(lun);

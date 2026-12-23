@@ -125,7 +125,7 @@ public:
    * the CPU halted trying), and run one instruction on the interpreter */
   bool service_interrupt();
   void exec_one();
-  std::string disasm(uint32_t addr);
+  std::string disasm(uint32_t addr, int *len = nullptr);
   void dump(FILE *f);
 };
 
