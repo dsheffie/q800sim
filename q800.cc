@@ -328,8 +328,52 @@ bool q800_t::load_linux(const std::string &kernel, const std::string &initrd, co
  * Checkpoints
  * ------------------------------------------------------------------------- */
 
+#ifdef __APPLE__
 #include <copyfile.h>
+#else
+#include <fcntl.h>
+#include <linux/fs.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #include "ckpt.hh"
+
+/* Copy a disk image beside a checkpoint: an APFS clone on macOS; on Linux a
+ * reflink where the file system has them, else a copy that keeps the holes. */
+static int clone_disk(const char *src, const char *dst) {
+#ifdef __APPLE__
+  return copyfile(src, dst, nullptr, COPYFILE_CLONE | COPYFILE_ALL);
+#else
+  int in = open(src, O_RDONLY);
+  if (in < 0) return -1;
+  struct stat st;
+  if (fstat(in, &st) != 0) { close(in); return -1; }
+  int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, st.st_mode & 0777);
+  if (out < 0) { close(in); return -1; }
+  int rc = 0;
+  if (ioctl(out, FICLONE, in) != 0) {
+    off_t pos = 0;
+    while (pos < st.st_size) {
+      off_t data = lseek(in, pos, SEEK_DATA);
+      if (data < 0) break;                       /* only a hole is left */
+      off_t hole = lseek(in, data, SEEK_HOLE);
+      if (hole < 0) hole = st.st_size;
+      off_t i = data, o = data;
+      while (i < hole) {
+        ssize_t n = copy_file_range(in, &i, out, &o, (size_t)(hole - i), 0);
+        if (n <= 0) { rc = -1; break; }
+      }
+      if (rc) break;
+      pos = hole;
+    }
+    if (rc == 0 && ftruncate(out, st.st_size) != 0) rc = -1;
+  }
+  close(in);
+  if (close(out) != 0) rc = -1;
+  return rc;
+#endif
+}
 
 static const uint32_t CKPT_MAGIC = 0x51383032;   /* "Q802": adds the SONIC */
 static const uint32_t CKPT_MAGIC_V1 = 0x51383031; /* "Q801" */
@@ -371,7 +415,7 @@ bool q800_t::save_checkpoint(const std::string &path) {
     if (scsi_paths[i].empty()) continue;
     std::string dst = path + ".scsi" + std::to_string(i);
     unlink(dst.c_str());
-    if (copyfile(scsi_paths[i].c_str(), dst.c_str(), nullptr, COPYFILE_CLONE | COPYFILE_ALL) != 0)
+    if (clone_disk(scsi_paths[i].c_str(), dst.c_str()) != 0)
       perror(dst.c_str());
   }
   fprintf(stderr, "checkpoint %s at instruction %llu\n", path.c_str(), (unsigned long long)cpu->icnt);

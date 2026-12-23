@@ -6,6 +6,14 @@
 #include <arpa/inet.h>
 #include <poll.h>
 #include <libslirp.h>
+/* libslirp before 4.8 (Ubuntu 24.04 has 4.7) names these differently */
+#if !SLIRP_CHECK_VERSION(4, 8, 0)
+typedef ssize_t slirp_ssize_t;
+typedef int slirp_os_socket;
+#define register_poll_socket register_poll_fd
+#define unregister_poll_socket unregister_poll_fd
+#define slirp_pollfds_fill_socket slirp_pollfds_fill
+#endif
 #include "net.hh"
 
 static int64_t host_ns() {
