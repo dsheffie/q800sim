@@ -27,11 +27,11 @@
  * before rounding), exact or not -- the accrued AUNFL needs INEX2 as well.
  * The condition codes, quotient byte and the exception status / accrued bits
  * are maintained; enabled FP exception traps are not taken. The
- * transcendentals, FMOD / FREM and packed decimal still compute on the host
- * (libm, strtod).
+ * transcendentals, FMOD / FREM and packed decimal trap to the system's
+ * software, as on a 68040 (vectors 11 and 55), with the operands in the FSAVE
+ * frame; FINT, FINTRZ, FSCALE, FGETEXP, FGETMAN and FMOVECR, which a 68040
+ * traps too, are computed here.
  */
-#include <cfenv>
-#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include "cpu_int.hh"
@@ -63,8 +63,6 @@ static int d_exp(uint64_t x) { return (int)(x >> 52) & 0x7ff; }
 static float64_t F(uint64_t x) { float64_t f; f.v = x; return f; }
 static float32_t F32(uint32_t x) { float32_t f; f.v = x; return f; }
 static uint64_t pow2(int k) { return (uint64_t)(0x3ff + k) << 52; }   /* 2^k, -1022 <= k <= 1023 */
-static double host_d(uint64_t x) { double d; memcpy(&d, &x, 8); return d; }
-static uint64_t host_bits(double d) { uint64_t u; memcpy(&u, &d, 8); return u; }
 
 /* ---------------------------------------------------------------------------
  * FPSR bookkeeping
@@ -197,50 +195,9 @@ static uint64_t i_to_d(int32_t v) { return i32_to_f64(v).v; }
 
 static const int fmt_size[8] = {4, 4, 12, 12, 2, 8, 1, 0};
 
-/* packed decimal (12 bytes): sign/exp sign, 3 exponent digits, 17 mantissa digits */
-static double unpack_decimal(const uint8_t *p) {
-  char buf[64];
-  int n = 0;
-  if (p[0] & 0x80) buf[n++] = '-';
-  buf[n++] = (char)('0' + (p[3] & 0xf));
-  buf[n++] = '.';
-  for (int i = 4; i < 12; i++) { buf[n++] = (char)('0' + (p[i] >> 4)); buf[n++] = (char)('0' + (p[i] & 0xf)); }
-  buf[n++] = 'e';
-  if (p[0] & 0x40) buf[n++] = '-';
-  buf[n++] = (char)('0' + (p[0] & 0xf));
-  buf[n++] = (char)('0' + (p[1] >> 4));
-  buf[n++] = (char)('0' + (p[1] & 0xf));
-  buf[n] = 0;
-  if ((p[0] & 0x7f) == 0x7f && (p[1] & 0xff) == 0xff) return NAN;
-  return strtod(buf, nullptr);
-}
-
-static void pack_decimal(double d, int k, uint8_t *p) {
-  memset(p, 0, 12);
-  if (std::isnan(d) || std::isinf(d)) {
-    p[0] = 0x7f; p[1] = 0xff;
-    if (std::isnan(d)) memset(p + 4, 0xff, 8);
-    if (std::signbit(d)) p[0] |= 0x80;
-    return;
-  }
-  int digits = k > 0 ? (k > 17 ? 17 : k) : 17;
-  char buf[64];
-  snprintf(buf, sizeof buf, "%.*e", digits - 1, fabs(d));
-  /* d.ddddde[+-]xx */
-  int exp10 = atoi(strchr(buf, 'e') + 1);
-  if (std::signbit(d)) p[0] |= 0x80;
-  if (exp10 < 0) { p[0] |= 0x40; exp10 = -exp10; }
-  p[0] |= (uint8_t)((exp10 / 100) % 10);
-  p[1] = (uint8_t)((((exp10 / 10) % 10) << 4) | (exp10 % 10));
-  p[3] = (uint8_t)(buf[0] - '0');
-  int di = 0;
-  for (const char *q = buf + 2; *q && *q != 'e' && di < 16; q++, di++) {
-    int v = *q - '0';
-    if (di & 1) p[4 + di / 2] |= (uint8_t)v; else p[4 + di / 2] = (uint8_t)(v << 4);
-  }
-}
-
-static uint64_t load_src(ctx_t &c, int fmt, int mode, int reg) {
+/* the source operand; ea: its address (0: a register or immediate); a packed
+ * decimal one (format 3) goes to pk */
+static uint64_t load_src(ctx_t &c, int fmt, int mode, int reg, uint32_t &ea, uint32_t pk[3]) {
   state_t &s = c.s;
   int size = fmt_size[fmt];
   if (mode == 0) {                        /* Dn: L, S, W, B only */
@@ -263,19 +220,19 @@ static uint64_t load_src(ctx_t &c, int fmt, int mode, int reg) {
       case 0: return i_to_d((int32_t)be(0, 4));
       case 1: return s_to_d((uint32_t)be(0, 4));
       case 2: { fpx_t x; x.se = (uint16_t)be(0, 2); x.m = be(4, 8); return to_d(x, 0); }
-      case 3: return host_bits(unpack_decimal(b));
+      case 3: for (int i = 0; i < 3; i++) pk[i] = (uint32_t)be(4 * i, 4); return 0;
       case 4: return i_to_d((int16_t)be(0, 2));
       case 5: return be(0, 8);
       case 6: return i_to_d((int8_t)b[0]);
     }
   }
   ea_t e = decode_ea(c, mode, reg, size == 12 ? 12 : size);
-  uint32_t a = e.addr;
+  uint32_t a = ea = e.addr;
   switch (fmt) {
     case 0: return i_to_d((int32_t)rd(s, a, 4));
     case 1: return s_to_d(rd(s, a, 4));
     case 2: { fpx_t x; x.se = (uint16_t)(rd(s, a, 4) >> 16); x.m = ((uint64_t)rd(s, a + 4, 4) << 32) | rd(s, a + 8, 4); return to_d(x, 0); }
-    case 3: { uint8_t b[12]; for (int i = 0; i < 12; i++) b[i] = (uint8_t)rd(s, a + i, 1); return host_bits(unpack_decimal(b)); }
+    case 3: for (int i = 0; i < 3; i++) pk[i] = rd(s, a + 4 * i, 4); return 0;
     case 4: return i_to_d((int16_t)rd(s, a, 2));
     case 5: return ((uint64_t)rd(s, a, 4) << 32) | rd(s, a + 4, 4);
     case 6: return i_to_d((int8_t)rd(s, a, 1));
@@ -305,7 +262,7 @@ static int64_t to_int(state_t &s, uint64_t v, int64_t lo, int64_t hi, int bits) 
 }
 
 /* FMOVE FPn,<ea> */
-static void store_dst(ctx_t &c, int fmt, int mode, int reg, int k, uint64_t v) {
+static void store_dst(ctx_t &c, int fmt, int mode, int reg, uint64_t v) {
   state_t &s = c.s;
   begin_op(s);
   uint32_t w32 = 0;
@@ -340,10 +297,8 @@ static void store_dst(ctx_t &c, int fmt, int mode, int reg, int k, uint64_t v) {
   uint32_t a = e.addr;
   if (have32) { wr(s, a, size, w32); return; }
   if (fmt == 5) { wr(s, a, 4, (uint32_t)(v >> 32)); wr(s, a + 4, 4, (uint32_t)v); return; }
-  if (fmt == 2) { fpx_t x = from_d(v); wr(s, a, 4, (uint32_t)x.se << 16); wr(s, a + 4, 4, (uint32_t)(x.m >> 32)); wr(s, a + 8, 4, (uint32_t)x.m); return; }
-  uint8_t b[12];
-  pack_decimal(host_d(v), k, b);
-  for (int i = 0; i < 12; i++) wr(s, a + i, 1, b[i]);
+  fpx_t x = from_d(v);                    /* extended */
+  wr(s, a, 4, (uint32_t)x.se << 16); wr(s, a + 4, 4, (uint32_t)(x.m >> 32)); wr(s, a + 8, 4, (uint32_t)x.m);
 }
 
 /* FMOVECR constants (68881 ROM offsets): the nearest doubles */
@@ -476,27 +431,30 @@ static uint64_t sf_scalbn(state_t &s, uint64_t y, int n) {
   return tiny_d(s, f64_mul(v, F(pow2(n))));
 }
 
-/* the transcendentals, FMOD / FREM and FSINCOS (FP2): host libm under the
- * FPCR's rounding mode, the host's flags merged */
-static uint64_t host_op(state_t &s, double (*fn)(double), uint64_t x) {
-  static const int modes[4] = {FE_TONEAREST, FE_TOWARDZERO, FE_DOWNWARD, FE_UPWARD};
-  std::feclearexcept(FE_ALL_EXCEPT);
-  std::fesetround(modes[(s.fpcr >> 4) & 3]);
-  volatile double r = fn(host_d(x));
-  int fe = std::fetestexcept(FE_ALL_EXCEPT);
-  std::fesetround(FE_TONEAREST);
-  if (fe & FE_INVALID) s.fpsr |= FPSR_OPERR;
-  if (fe & FE_OVERFLOW) s.fpsr |= FPSR_OVFL;
-  if (fe & FE_UNDERFLOW) s.fpsr |= FPSR_UNFL;
-  if (fe & FE_DIVBYZERO) s.fpsr |= FPSR_DZ;
-  if (fe & FE_INEXACT) s.fpsr |= FPSR_INEX2;
-  return dnan(host_bits(r));
-}
-static double h_p10(double x) { return pow(10.0, x); }
-
 /* ---------------------------------------------------------------------------
  * the arithmetic
  * ------------------------------------------------------------------------- */
+
+/* the operations a 68040 leaves to software, and the undefined ones */
+static bool op_unimp(int op) {
+  switch (op)
+    {
+    case 0x02: case 0x06: case 0x08: case 0x09: case 0x0a: case 0x0c: case 0x0d: case 0x0e:
+    case 0x0f: case 0x10: case 0x11: case 0x12: case 0x14: case 0x15: case 0x16: case 0x19:
+    case 0x1c: case 0x1d: case 0x21: case 0x25:
+      return true;
+    default:
+      return op >= 0x30 && op <= 0x37;    /* FSINCOS */
+    }
+}
+static bool op_undef(int op) {
+  if (op & 0x40) {
+    op = (op == 0x41 || op == 0x45) ? 0x04 : (op & 0x3b);
+    if (op_unimp(op)) return true;        /* no FS* / FD* form of those */
+  }
+  return op == 0x05 || op == 0x07 || op == 0x0b || op == 0x13 || op == 0x17 || op == 0x1b ||
+         (op >= 0x29 && op <= 0x2f) || op == 0x39 || op > 0x3a;
+}
 
 static bool dyadic(int op) {
   return (op >= 0x20 && op <= 0x28) || op == 0x38;
@@ -513,15 +471,9 @@ static void arith(ctx_t &c, uint16_t ext, uint64_t src) {
     op = (op == 0x41 || op == 0x45) ? 0x04 : (op & 0x3b);   /* FSSQRT / FDSQRT: FSQRT */
   }
   bool store = op != 0x38 && op != 0x3a;
-  s.fpsr &= ~0x00ff0000u;                 /* quotient */
-  bool is_sincos = op >= 0x30 && op <= 0x37;
-  if (!((op <= 0x28 && op != 0x05 && op != 0x07 && op != 0x0b && op != 0x13 && op != 0x17 && op != 0x1b) ||
-        is_sincos || op == 0x38 || op == 0x3a))
-    raise(c, VEC_LINE_F);
   /* NaN operands (MC68881UM 4.5.4): no rounding precision, no other flag */
   if (dyadic(op) ? (d_nan(dst) || d_nan(src)) : d_nan(src)) {
     r = dyadic(op) ? nan2(s, dst, src) : nan1(s, src);
-    if (is_sincos) s.fp[ext & 7] = from_d(r);
     if (store) s.fp[dreg] = from_d(r);
     set_cc(s, r);
     if (op == 0x38) s.fpsr &= ~FPSR_I;
@@ -586,49 +538,6 @@ static void arith(ctx_t &c, uint16_t ext, uint64_t src) {
       }
       break;
     case 0x3a: r = src; break;                                            /* FTST */
-    /* FP2: the host's libm */
-    case 0x02: r = host_op(s, sinh, src); break;
-    case 0x06: r = host_op(s, log1p, src); break;
-    case 0x08: r = host_op(s, expm1, src); break;
-    case 0x09: r = host_op(s, tanh, src); break;
-    case 0x0a: r = host_op(s, atan, src); break;
-    case 0x0c: r = host_op(s, asin, src); break;
-    case 0x0d: r = host_op(s, atanh, src); break;
-    case 0x0e: r = host_op(s, sin, src); break;
-    case 0x0f: r = host_op(s, tan, src); break;
-    case 0x10: r = host_op(s, exp, src); break;
-    case 0x11: r = host_op(s, exp2, src); break;
-    case 0x12: r = host_op(s, h_p10, src); break;
-    case 0x14: r = host_op(s, log, src); break;
-    case 0x15: r = host_op(s, log10, src); break;
-    case 0x16: r = host_op(s, log2, src); break;
-    case 0x19: r = host_op(s, cosh, src); break;
-    case 0x1c: r = host_op(s, acos, src); break;
-    case 0x1d: r = host_op(s, cos, src); break;
-    case 0x21: case 0x25: {                                               /* FMOD, FREM */
-      double dd = host_d(dst), sd = host_d(src);
-      static const int modes[4] = {FE_TONEAREST, FE_TOWARDZERO, FE_DOWNWARD, FE_UPWARD};
-      std::feclearexcept(FE_ALL_EXCEPT);
-      std::fesetround(modes[rm]);
-      volatile double q = op == 0x21 ? trunc(dd / sd) : std::nearbyint(dd / sd);
-      volatile double rr = op == 0x21 ? fmod(dd, sd) : remainder(dd, sd);
-      int fe = std::fetestexcept(FE_ALL_EXCEPT);
-      std::fesetround(FE_TONEAREST);
-      if (fe & FE_INVALID) s.fpsr |= FPSR_OPERR;
-      if (fe & FE_UNDERFLOW) s.fpsr |= FPSR_UNFL;
-      if (fe & FE_INEXACT) s.fpsr |= FPSR_INEX2;
-      r = dnan(host_bits(rr));
-      if (!std::isnan(q)) {
-        uint32_t qb = (uint32_t)fmod(fabs(q), 128.0) & 0x7f;
-        if (std::signbit(q)) qb |= 0x80;
-        s.fpsr |= qb << 16;
-      }
-      break;
-    }
-    default:                                                              /* FSINCOS */
-      s.fp[ext & 7] = from_d(round_prec(s, host_op(s, cos, src), prec));
-      r = host_op(s, sin, src);
-      break;
   }
   s.fpsr |= fl;
   if (store) {
@@ -730,20 +639,157 @@ static void fmovem_data(ctx_t &c, uint16_t ext) {
  * FSAVE / FRESTORE, conditions
  * ------------------------------------------------------------------------- */
 
-void exec_fsave(ctx_t &c, uint32_t ea) {
-  /* a null frame until the FPU has been used, then an idle frame */
-  wr(c.s, ea, 4, c.s.fpu_null ? 0 : 0x41000000);
+/* fp_pend */
+enum : uint32_t {
+  FPP_UNIMP = 1,       /* an unimplemented operation (vector 11): a 52-byte frame */
+  FPP_BUSY = 2,        /* an unsupported data type (vector 55): a 100-byte frame */
+  FPP_PACKED = 4       /* fp_opnd is a packed decimal source */
+};
+
+static void set_ext(uint32_t w[3], const fpx_t &x) {
+  w[0] = (uint32_t)x.se << 16;
+  w[1] = (uint32_t)(x.m >> 32);
+  w[2] = (uint32_t)x.m;
 }
 
+/* an operand's tag in bits 31:29: 0 normal, 1 zero, 2 infinity, 3 NaN (no
+ * double is an extended denormal) */
+static uint32_t ftag(const uint32_t x[3]) {
+  if ((x[0] & 0x7fff0000) == 0x7fff0000) return ((x[1] << 1) | x[2]) ? 3u << 29 : 2u << 29;
+  return (x[1] | x[2]) ? 0 : 1u << 29;
+}
+
+uint32_t fsave_size(const state_t &s) {
+  return (s.fp_pend & FPP_BUSY) ? 100 : (s.fp_pend & FPP_UNIMP) ? 52 : 4;
+}
+
+/* Null until the FPU has been used, then idle; after an unimplemented
+ * operation or data type the 68040's frame for it, revision $41. The last 48
+ * bytes of both, and the names, are fpsp.h's. */
+void exec_fsave(ctx_t &c, uint32_t ea) {
+  state_t &s = c.s;
+  uint32_t n = fsave_size(s) / 4, f[25] = {0};
+  f[0] = s.fpu_null ? 0 : 0x41000000 | ((n - 1) * 4) << 16;
+  if (n > 1) {
+    uint32_t *e = f + n;                  /* the end of the frame */
+    uint32_t cmd = s.fp_cmd, *et = e - 3, *fpt = e - 6;
+    bool out = (cmd >> 13) == 3, packed = s.fp_pend & FPP_PACKED;
+    if (n == 25) e[-15] = s.fpiar;        /* FPIARCU */
+    e[-12] = ((cmd & 0x3c3) | ((cmd & 0x38) >> 1) | ((cmd & 4) << 3)) << 16;   /* CMDREG3B */
+    e[-9] = cmd << 16;                    /* CMDREG1B */
+    if (packed) {
+      fpt[2] = s.fp_opnd[0];              /* its first word is in FPTEMP */
+      e[-10] = 7u << 29;                  /* STAG */
+    } else {
+      et[0] = s.fp_opnd[0];
+      e[-10] = ftag(s.fp_opnd);
+    }
+    et[1] = s.fp_opnd[1];
+    et[2] = s.fp_opnd[2];
+    if (!out) {
+      e[-8] = ftag(s.fp_dst);             /* DTAG */
+      if (!packed) memcpy(fpt, s.fp_dst, sizeof s.fp_dst);
+    }
+    e[-7] = (packed || out ? 1u << 26 : 0) | (out ? 1u << 20 : 0);   /* E1, T */
+  }
+  for (uint32_t i = 0; i < n; i++) wr(s, ea + 4 * i, 4, f[i]);
+  s.fp_pend = 0;
+}
+
+static void arith(ctx_t &c, uint16_t ext, uint64_t src);
+
+/* the frame's size, or 0 for one that is not a 68040's (a format error) */
+uint32_t frestore_size(uint32_t v) {
+  uint32_t n = (v >> 16) & 0xff;
+  if ((v >> 24) == 0) return 4;
+  return ((v >> 24) == 0x41 && (n == 0 || n == 0x30 || n == 0x60)) ? 4 + n : 0;
+}
+
+/* An unimplemented or busy frame is what the next FSAVE reports again (a
+ * task switch before the handler's own FSAVE); a busy frame that software has
+ * marked (CU_SAVEPC $FE) resumes its operation, with the source operand
+ * the software converted to extended. */
 void exec_frestore(ctx_t &c, uint32_t ea) {
-  uint32_t v = rd(c.s, ea, 4);
+  state_t &s = c.s;
+  uint32_t v = rd(s, ea, 4);
+  s.fp_pend = 0;
   if ((v >> 24) == 0) {                   /* null frame: reset the FPU */
-    c.s.fpu_null = true;
-    c.s.fpcr = c.s.fpsr = c.s.fpiar = 0;
-    for (auto &f : c.s.fp) f = from_d(D_DNAN);   /* the default NaN, as a double holds it */
+    s.fpu_null = true;
+    s.fpcr = s.fpsr = s.fpiar = 0;
+    for (auto &f : s.fp) f = from_d(D_DNAN);   /* the default NaN, as a double holds it */
     return;
   }
-  c.s.fpu_null = false;
+  s.fpu_null = false;
+  uint32_t n = frestore_size(v);
+  if (n > 4 && !(n == 100 && rd(s, ea + 8, 1) == 0xfe)) {
+    uint32_t end = ea + n;
+    s.fp_cmd = rd(s, end - 36, 2);
+    bool pk = (rd(s, end - 28, 4) & (1u << 26)) && (s.fp_cmd >> 13) != 3;
+    for (int i = 0; i < 3; i++) {
+      s.fp_dst[i] = rd(s, end - 24 + 4 * i, 4);
+      s.fp_opnd[i] = rd(s, end - 12 + 4 * i, 4);
+    }
+    if (pk) s.fp_opnd[0] = s.fp_dst[2];
+    s.fp_pend = (n == 100 ? FPP_BUSY : FPP_UNIMP) | (pk ? FPP_PACKED : 0);
+  } else if (n == 100) {
+    uint16_t cmd = (uint16_t)rd(s, ea + 64, 2);
+    fpx_t x;
+    x.se = (uint16_t)rd(s, ea + 88, 2);
+    x.m = ((uint64_t)rd(s, ea + 92, 4) << 32) | rd(s, ea + 96, 4);
+    if ((cmd & 0x7f) == 5) cmd ^= 1;      /* FSQRT, see unsupp() */
+    begin_op(s);
+    arith(c, cmd, to_d(x, 0));
+    end_op(s);
+  }
+}
+
+/* FSIN, FCOS, FTAN and FSINCOS of |x| >= 32: Motorola's package reduces from
+ * 15 pi up itself, rounding to an integer by adding 2^63, which needs a 64-bit
+ * significand where the registers here hold doubles.  So reduce the operand in
+ * the frame, modulo 2 pi into [-pi, pi], with the 66-bit pi of the package
+ * ($C90FDAA2 and $85A308D3, 34 bits lower).  From about 2^66 up nothing is
+ * left of the operand (as on a 68881); 2^127 and more only stay in range. */
+static bool op_trig(int op) { return op == 0x0e || op == 0x0f || op == 0x1d || (op & 0x78) == 0x30; }
+static void trig_reduce(uint32_t x[3]) {
+  int e = (int)((x[0] >> 16) & 0x7fff) - 16383;
+  if (e < 5 || e == 16384) return;
+  if (e > 127) e = 127;
+  /* in units of 2^-63: |x| = m 2^e, 2 pi = p */
+  const unsigned __int128 p = ((unsigned __int128)0xc90fdaa2u << 34) + 0x85a308d3u;
+  unsigned __int128 r = ((uint64_t)x[1] << 32) | x[2];
+  for (int i = 0; i < e; i++) {
+    r <<= 1;
+    if (r >= p) r -= p;
+  }
+  uint32_t sign = x[0] & 0x80000000;
+  if (r > p - r) { r = p - r; sign ^= 0x80000000; }
+  int k = 0;
+  while (r >> 64) { r >>= 1; k++; }       /* at most one bit, below any register's */
+  uint64_t m = (uint64_t)r;
+  while (!(m >> 63)) { m <<= 1; k--; }
+  x[0] = sign | (uint32_t)(16383 + k) << 16;
+  x[1] = (uint32_t)(m >> 32);
+  x[2] = (uint32_t)m;
+}
+
+/* an unimplemented operation: vector 11, format 2, past the instruction */
+[[noreturn]] static void unimp(ctx_t &c, uint16_t cmd, bool packed, uint32_t ea) {
+  set_ext(c.s.fp_dst, c.s.fp[(cmd >> 7) & 7]);
+  c.s.fp_pend = FPP_UNIMP | (packed ? FPP_PACKED : 0);
+  c.s.fp_cmd = cmd;
+  throw insn_exc{VEC_LINE_F, c.pc, 2, ea};
+}
+
+/* packed decimal: vector 55, format 0 for a source and 3 for a destination.
+ * A 68040 holds a source's until the next FP instruction; it is taken at once
+ * here, with the same stacked PC when that instruction comes next. The frame
+ * has FSQRT's command as 5 (FPSP looks at its low bit). */
+[[noreturn]] static void unsupp(ctx_t &c, uint16_t cmd, uint32_t ea) {
+  bool out = (cmd >> 13) == 3;
+  set_ext(c.s.fp_dst, c.s.fp[(cmd >> 7) & 7]);
+  c.s.fp_pend = FPP_BUSY | (out ? 0 : FPP_PACKED);
+  c.s.fp_cmd = (cmd & 0x7f) == 4 && !out ? cmd | 1 : cmd;
+  throw insn_exc{VEC_FP_UNIMP, c.pc, out ? 3 : 0, out ? ea : 0};
 }
 
 static bool fcond(state_t &s, int cc) {
@@ -773,7 +819,7 @@ void exec_fpu(ctx_t &c) {
   state_t &s = c.s;
   uint16_t op = c.op;
   int type = (op >> 6) & 7, mode = (op >> 3) & 7, reg = op & 7;
-  if (type < 4) s.fpu_null = false;       /* FSAVE/FRESTORE don't count as use */
+  if (type < 4) { s.fpu_null = false; s.fp_pend = 0; }   /* FSAVE/FRESTORE don't count as use */
   switch (type) {
     case 0: {                             /* general */
       uint16_t ext = fetch16(c);
@@ -784,10 +830,13 @@ void exec_fpu(ctx_t &c) {
         s.fpiar = c.ipc;
         uint64_t v = to_d(s.fp[(ext >> 7) & 7], 0);
         int fmt = (ext >> 10) & 7;
-        int k = ext & 0x7f;
-        if (fmt == 7) { k = (int8_t)(s.d[(ext >> 4) & 7] << 1) >> 1; fmt = 3; }   /* dynamic k */
-        else if (fmt == 3) k = (int8_t)(k << 1) >> 1;
-        store_dst(c, fmt, mode, reg, k, v);
+        if (fmt == 3 || fmt == 7) {       /* packed, static or dynamic k */
+          if (mode < 2 || (mode == 7 && reg >= 2)) raise(c, VEC_LINE_F);
+          uint32_t ea = decode_ea(c, mode, reg, 12).addr;
+          set_ext(s.fp_opnd, from_d(v));
+          unsupp(c, ext, ea);
+        }
+        store_dst(c, fmt, mode, reg, v);
         return;
       }
       if (cls != 0 && cls != 2) raise(c, VEC_LINE_F);
@@ -800,7 +849,19 @@ void exec_fpu(ctx_t &c) {
         end_op(s);
         return;
       }
-      uint64_t src = cls == 0 ? to_d(s.fp[(ext >> 10) & 7], 0) : load_src(c, (ext >> 10) & 7, mode, reg);
+      int opm = ext & 0x7f;
+      if (op_undef(opm)) raise(c, VEC_LINE_F);
+      bool packed = cls == 2 && ((ext >> 10) & 7) == 3;
+      uint32_t ea = 0;
+      uint64_t src = cls == 0 ? to_d(s.fp[(ext >> 10) & 7], 0) : load_src(c, (ext >> 10) & 7, mode, reg, ea, s.fp_opnd);
+      if (op_unimp(opm)) {
+        if (!packed) {
+          set_ext(s.fp_opnd, from_d(src));
+          if (op_trig(opm)) trig_reduce(s.fp_opnd);
+        }
+        unimp(c, ext, packed, ea);
+      }
+      if (packed) unsupp(c, ext, ea);
       begin_op(s);
       arith(c, ext, src);
       end_op(s);
@@ -842,9 +903,16 @@ void exec_fpu(ctx_t &c) {
       if (!(ctl || mode == (type == 4 ? 4 : 3))) raise(c, VEC_ILLEGAL);
       if (!super(s)) raise(c, VEC_PRIV);
       uint32_t a;
-      if (type == 4 && mode == 4) { s.a[reg] -= 4; a = s.a[reg]; }
-      else if (type == 5 && mode == 3) { a = s.a[reg]; s.a[reg] += 4; }
-      else a = decode_ea(c, mode, reg, 4).addr;
+      if (type == 4) {
+        uint32_t n = fsave_size(s);
+        if (mode == 4) { s.a[reg] -= n; a = s.a[reg]; }
+        else a = decode_ea(c, mode, reg, 4).addr;
+      } else {
+        a = mode == 3 ? s.a[reg] : decode_ea(c, mode, reg, 4).addr;
+        uint32_t n = frestore_size(rd(s, a, 4));
+        if (n == 0) raise(c, VEC_FORMAT);
+        if (mode == 3) s.a[reg] += n;
+      }
       if (type == 4) exec_fsave(c, a); else exec_frestore(c, a);
       return;
     }

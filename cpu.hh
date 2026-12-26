@@ -76,6 +76,10 @@ public:
   /* FPU */
   fpx_t fp[8];
   uint32_t fpcr = 0, fpsr = 0, fpiar = 0;
+  /* what the next FSAVE reports after an unimplemented operation or data type:
+   * FPP_* and the command word, the source operand (extended or packed) and the
+   * destination register's value. The next FP instruction clears fp_pend */
+  uint32_t fp_pend = 0, fp_cmd = 0, fp_opnd[3] = {0}, fp_dst[3] = {0};
   bool fpu_null = true;        /* FSAVE produces a null frame until the FPU is used */
 
   bool stopped = false;        /* STOP: waiting for an interrupt */

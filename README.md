@@ -17,10 +17,11 @@ TLB that behaves like the 68040's ATC.
 - CPU: the 68040 integer instruction set, the 68040 MMU (table walk,
   transparent translation, PTEST), exceptions with 68040 frames (access faults
   restart the instruction, as qemu does), interrupts, STOP, trace (T1).
-- FPU: the whole 68881 instruction set in "hardware" (as qemu does, so the
-  68040 FPSP is never entered), with the arithmetic in host double precision
-  for now: exact for single/double work, not for extended intermediates
-  (SoftFloat floatx80 to come).
+- FPU: as a 68040's, the transcendentals, FMOD / FREM and packed decimal trap
+  to the system's software (vectors 11 and 55, with FSAVE's frames), which
+  Linux and the Mac ROM bring. The rest is in "hardware", with the arithmetic
+  in double precision (SoftFloat): exact for single/double work, not for
+  extended intermediates.
 - Machine: RAM, ROM, the mirrored I/O window, the glue's interrupt levels,
   VIA1 (timers, 60 Hz/1 Hz ticks, RTC/PRAM, ADB with no devices), VIA2, the
   SCC (console on channel A), the 53C96 ESP SCSI controller with pseudo-DMA

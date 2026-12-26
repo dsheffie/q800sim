@@ -419,7 +419,7 @@ void state_t::exec_one() {
    * for line F) and put them back on a fault */
   char *ib = reinterpret_cast<char *>(d), *fb = reinterpret_cast<char *>(fp);
   const size_t isz = reinterpret_cast<char *>(&srp + 1) - ib, fsz = reinterpret_cast<char *>(&fpu_null + 1) - fb;
-  char isnap[160], fsnap[176];
+  char isnap[160], fsnap[192];
   static_assert(sizeof isnap >= 4 * 30, "snapshot size");
   bool fsaved = false;
   if (isz > sizeof isnap || fsz > sizeof fsnap) abort();
@@ -463,7 +463,9 @@ void state_t::exec_one() {
     }
   } catch (insn_exc &e) {
     /* the instruction's register effects before the exception are kept only
-     * where the 68040 keeps them (TRAP/CHK/zero-divide set them up already) */
+     * where the 68040 keeps them (TRAP/CHK/zero-divide set them up already);
+     * an FP instruction that raises one as itself leaves the FPU as it was */
+    if (fsaved && e.pc == c.ipc) memcpy(fb, fsnap, fsz);
     icnt++;
     try {
       take_insn_exc(*this, e);
