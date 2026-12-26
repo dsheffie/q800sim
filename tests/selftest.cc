@@ -85,6 +85,69 @@ int main() {
     check("after rte", s.d[7], 1);
     check("sp after rte", s.a[7], 0x8000);
   }
+  /* trace: the handler counts in d7 and adds up the traced addresses in d6 */
+  {
+    auto trace = [&](uint16_t sr, uint32_t n, uint32_t sum) {
+      std::vector<uint16_t> code = {0x46fc, sr,          /* 1000: move #sr,sr */
+                                    0x7001,              /* 1004: moveq #1,d0 */
+                                    0x6602,              /* 1006: bne.s 100a (taken) */
+                                    0x7002,              /* 1008: */
+                                    0x6702,              /* 100a: beq.s 100e (not taken) */
+                                    0x4e71,              /* 100c: nop */
+                                    0x4e41,              /* 100e: trap #1 (no trace on a 68040) */
+                                    0x46fc, 0x2700,      /* 1010: move #$2700,sr */
+                                    0x4e72, 0x2700};     /* 1014: stop #$2700 */
+      std::fill(b.m.begin(), b.m.end(), 0);
+      b.put32(0, 0x8000);
+      b.put32(4, 0x1000);
+      for (size_t i = 0; i < code.size(); i++) b.put16(0x1000 + 2 * (uint32_t)i, code[i]);
+      b.put32(33 * 4, 0x1100);
+      b.put16(0x1100, 0x4e73);             /* rte */
+      b.put32(9 * 4, 0x1200);
+      const uint16_t h[] = {0x5287, 0xdcaf, 0x0008, 0x4e73};   /* addq.l #1,d7; add.l 8(sp),d6; rte */
+      for (int i = 0; i < 4; i++) b.put16(0x1200 + 2 * i, h[i]);
+      s = state_t(); s.bus = &b; s.reset();
+      for (int i = 0; i < 1000 && !s.stopped; i++) s.step();
+      check("trace count", s.d[7], n);
+      check("trace addresses", s.d[6], sum);
+      check("trace sp", s.a[7], 0x8000);
+    };
+    trace(0xa700, 5, 0x1004 + 0x1006 + 0x100a + 0x100c + 0x1010);
+    trace(0x6700, 3, 0x1006 + 0x100c + 0x1010);
+    trace(0x2700, 0, 0);
+  }
+  /* address error: an odd target, by an instruction at 1006 (after moveq #3,d0
+   * and lea 0x6001.w,a0); the handler takes the frame's pc, address and format */
+  {
+    auto odd = [&](const char *name, std::vector<uint16_t> insn, uint32_t target) {
+      std::vector<uint16_t> code = {0x7003, 0x41f8, 0x6001};
+      code.insert(code.end(), insn.begin(), insn.end());
+      std::fill(b.m.begin(), b.m.end(), 0);
+      b.put32(0, 0x7000);
+      b.put32(4, 0x1000);
+      for (size_t i = 0; i < code.size(); i++) b.put16(0x1000 + 2 * (uint32_t)i, code[i]);
+      b.put16(0x7000, 0x2000); b.put32(0x7002, 0x6001); b.put16(0x7006, 0);   /* a format 0 frame */
+      b.put32(3 * 4, 0x1200);
+      const uint16_t h[] = {0x222f, 2, 0x242f, 8, 0x362f, 6, 0x4e72, 0x2700};
+      for (int i = 0; i < 8; i++) b.put16(0x1200 + 2 * i, h[i]);
+      s = state_t(); s.bus = &b; s.reset();
+      for (int i = 0; i < 20 && !s.stopped; i++) s.step();
+      check(name, s.d[1], 0x1006);
+      check(name, s.d[2], target & ~1u);
+      check(name, s.d[3], 0x200c);
+      check(name, s.a[7], 0x7000 - 12);
+      check(name, s.d[0], 3);
+    };
+    odd("bra odd", {0x6000, 0x0101}, 0x1109);
+    odd("beq odd (not taken)", {0x6700, 0x0101}, 0x1109);
+    odd("bsr odd", {0x6100, 0x0101}, 0x1109);
+    odd("dbf odd", {0x51c8, 0x0101}, 0x1109);
+    odd("jmp odd", {0x4ed0}, 0x6001);
+    odd("jsr odd", {0x4e90}, 0x6001);
+    odd("rte odd", {0x4e73}, 0x6001);
+    odd("fbf odd", {0xf280, 0x0101}, 0x1109);
+    odd("fdbf odd", {0xf248, 0x0000, 0x0101}, 0x110b);
+  }
   /* bit field extract and shifts */
   run(b, s, {0x203c, 0x1234, 0x5678,            /* move.l #$12345678,d0 */
              0xe9c0, 0x1208,                    /* bfextu d0{8:8},d1 -> $34 */

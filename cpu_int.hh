@@ -15,6 +15,7 @@ struct access_fault {
 /* an exception raised by an instruction (illegal, privilege, TRAP, ...).
  * fmt 0: SR, PC, vector; fmt 2: + addr (the instruction address for traps);
  * fmt 3: + ea (FP post-instruction); fmt 4: + ea and the instruction PC. */
+struct address_error { uint32_t target; };
 struct insn_exc {
   int vec;
   uint32_t pc;         /* the PC to stack */
@@ -39,6 +40,11 @@ struct ctx_t {
   uint32_t ipc;        /* address of the opword */
   uint16_t op;
   uint32_t pc;         /* next extension word / next instruction */
+  bool flow = false;   /* the instruction changed the flow (T0 trace) */
+  /* an odd target is an address error, whether or not a conditional branch
+   * is taken (the 68040); nothing of the instruction is done */
+  void check_target(uint32_t a) { if (a & 1) throw address_error{a}; }
+  void jump(uint32_t a) { check_target(a); pc = a; flow = true; }
   ctx_t(state_t &s_) : s(s_) {}
 };
 

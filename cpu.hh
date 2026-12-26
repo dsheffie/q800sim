@@ -80,6 +80,8 @@ public:
 
   bool stopped = false;        /* STOP: waiting for an interrupt */
   bool halted = false;         /* double fault */
+  bool trace_pend = false;     /* the last instruction was traced: vector 9 is the next step */
+  uint32_t trace_ipc = 0;      /* that instruction's address */
   uint64_t icnt = 0;           /* instructions executed */
   int last_ipl = 0;            /* the interrupt level last seen (level 7 is edge-triggered) */
 

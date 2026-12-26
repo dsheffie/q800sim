@@ -811,10 +811,11 @@ void exec_fpu(ctx_t &c) {
       bool t = fcond(s, ext & 0x3f);
       if (mode == 1) {                    /* FDBcc */
         int16_t d = (int16_t)fetch16(c);
+        c.check_target(c.ipc + 4 + (uint32_t)(int32_t)d);
         if (t) return;
         uint16_t cnt = (uint16_t)(s.d[reg] - 1);
         s.d[reg] = (s.d[reg] & 0xffff0000) | cnt;
-        if (cnt != 0xffff) c.pc = c.ipc + 4 + (uint32_t)(int32_t)d;
+        if (cnt != 0xffff) c.jump(c.ipc + 4 + (uint32_t)(int32_t)d);
         return;
       }
       if (mode == 7 && reg >= 2 && reg <= 4) {   /* FTRAPcc */
@@ -830,7 +831,8 @@ void exec_fpu(ctx_t &c) {
     }
     case 2: case 3: {                     /* FBcc.W / FBcc.L (FNOP is FBF.W 0) */
       int32_t d = type == 2 ? (int16_t)fetch16(c) : (int32_t)fetch32(c);
-      if (fcond(s, op & 0x3f)) c.pc = c.ipc + 2 + (uint32_t)d;
+      c.check_target(c.ipc + 2 + (uint32_t)d);
+      if (fcond(s, op & 0x3f)) c.jump(c.ipc + 2 + (uint32_t)d);
       return;
     }
     case 4: case 5: {                     /* FSAVE / FRESTORE */

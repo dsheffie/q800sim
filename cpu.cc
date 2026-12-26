@@ -282,7 +282,7 @@ static void take_interrupt(state_t &s, int level) {
     set_sr(s, (uint16_t)(s.sr & ~SR_M));
     push16(s, (uint16_t)(0x1000 | vec * 4));
     push32(s, s.pc);
-    push16(s, old);
+    push16(s, (uint16_t)(old | SR_S));           /* S set: RTE goes on to the master stack */
   }
   s.sr = (uint16_t)((s.sr & ~SR_I) | (level << 8));
   exc_vector(s, vec);
@@ -378,6 +378,15 @@ void state_t::step() {
 
 bool state_t::service_interrupt() {
   cur_ipc = 0;                          /* Q8_LDSTATS: frame pushes are not an instruction's */
+  if (trace_pend && !halted) {          /* before any interrupt, and out of a STOP */
+    trace_pend = false;
+    try {
+      take_insn_exc(*this, insn_exc{VEC_TRACE, pc, 2, trace_ipc});
+    } catch (access_fault &) {
+      halted = true;
+    }
+    return true;
+  }
   int lvl = bus->irq_level();
   bool nmi = lvl == 7 && last_ipl != 7;
   last_ipl = lvl;
@@ -390,6 +399,18 @@ bool state_t::service_interrupt() {
     return true;
   }
   return false;
+}
+
+/* The instructions trace on change of flow (T0) takes though they do not
+ * jump: those that synchronize the 68040's pipeline (as Previous's list) --
+ * SR writes, MOVE An,USP, NOP, MOVEC Rn,Rc, CAS, CAS2, MOVES, CINV / CPUSH,
+ * PFLUSH, PTEST.  Not STOP. */
+static bool t0_sync(uint16_t op) {
+  if ((op & 0xffc0) == 0x46c0 || op == 0x007c || op == 0x027c || op == 0x0a7c) return true;
+  if ((op & 0xfff8) == 0x4e60 || op == 0x4e71 || op == 0x4e7b) return true;
+  if ((op & 0xf9c0) == 0x08c0 && (op & 0x0600)) return true;       /* CAS, CAS2 */
+  if ((op & 0xff00) == 0x0e00 && (op & 0xc0) != 0xc0) return true; /* MOVES */
+  return (op & 0xff00) == 0xf400 || (op & 0xffe0) == 0xf500 || (op & 0xffd8) == 0xf548;
 }
 
 void state_t::exec_one() {
@@ -408,7 +429,7 @@ void state_t::exec_one() {
   c.pc = pc;
   cur_ipc = pc;
   cur_nacc = 0;
-  bool tracing = sr & SR_T1;
+  const uint16_t tsr = sr;       /* the trace bits when the instruction starts */
   try {
     c.op = fetch16(c);
     if (mix_on) mix_count(c.ipc, c.op, !(sr & SR_S));
@@ -416,7 +437,12 @@ void state_t::exec_one() {
     if (trace) fprintf(trace, "%08x: %04x  %s\n", c.ipc, c.op, disasm(c.ipc).c_str());
     exec_insn(c);
     icnt++;
-    if (tracing) take_insn_exc(*this, insn_exc{VEC_TRACE, pc, 2, c.ipc});
+    /* (not after an instruction that took an exception, TRAP and CHK
+     * included: the 68040, unlike the 68020 and 68030) */
+    if ((tsr & SR_T1) || ((tsr & SR_T0) && (c.flow || t0_sync(c.op)))) {
+      trace_pend = true;
+      trace_ipc = c.ipc;
+    }
   } catch (access_fault &f) {
     memcpy(ib, isnap, isz);
     if (fsaved) memcpy(fb, fsnap, fsz);
@@ -425,6 +451,15 @@ void state_t::exec_one() {
     } catch (access_fault &) {
       halted = true;
       fprintf(stderr, "double fault at %08x (fault address %08x)\n", c.ipc, f.addr);
+    }
+  } catch (address_error &e) {
+    memcpy(ib, isnap, isz);
+    if (fsaved) memcpy(fb, fsnap, fsz);
+    icnt++;
+    try {
+      take_insn_exc(*this, insn_exc{VEC_ADDRESS, c.ipc, 2, e.target & ~1u});
+    } catch (access_fault &) {
+      halted = true;
     }
   } catch (insn_exc &e) {
     /* the instruction's register effects before the exception are kept only

@@ -585,16 +585,24 @@ static void rte(ctx_t &c) {
     uint32_t npc = rd(s, sp + 2, 4);
     uint16_t fv = (uint16_t)rd(s, sp + 6, 2);
     int fmt = fv >> 12, len;
+    bool ct = false;
+    uint32_t ea = 0;
     switch (fmt) {
       case 0: case 1: len = 8; break;
       case 2: case 3: len = 12; break;
       case 4: len = 16; break;
-      case 7: len = 60; break;
+      case 7:
+        len = 60;
+        ct = rd(s, sp + 12, 2) & 0x2000;   /* SSW.CT: continue a trace, of the instruction at EA */
+        if (ct) ea = rd(s, sp + 8, 4);
+        break;
       default: raise(c, VEC_FORMAT);
     }
+    if (fmt != 1) c.check_target(npc);
     s.a[7] = sp + len;
     set_sr(s, nsr);
-    c.pc = npc;
+    c.jump(npc);
+    if (ct) throw insn_exc{VEC_TRACE, npc, 2, ea};
     if (fmt != 1) return;                /* throwaway: continue on the new stack */
   }
 }
@@ -697,11 +705,11 @@ static void line4(ctx_t &c) {
     case 0x4c80: case 0x4cc0: movem(c); return;
     case 0x4e80:                         /* JSR */
       if (!is_control(mode, reg)) raise(c, VEC_ILLEGAL);
-      { uint32_t a = decode_ea(c, mode, reg, 4).addr; push32(s, c.pc); c.pc = a; }
+      { uint32_t a = decode_ea(c, mode, reg, 4).addr; c.check_target(a); push32(s, c.pc); c.jump(a); }
       return;
     case 0x4ec0:                         /* JMP */
       if (!is_control(mode, reg)) raise(c, VEC_ILLEGAL);
-      c.pc = decode_ea(c, mode, reg, 4).addr;
+      c.jump(decode_ea(c, mode, reg, 4).addr);
       return;
   }
   if ((op & 0xff00) == 0x4e00 && (op & 0xf0) >= 0x40 && (op & 0xc0) == 0x40) {
@@ -735,17 +743,17 @@ static void line4(ctx_t &c) {
       case 0x4e73: rte(c); return;
       case 0x4e74: {                                                /* RTD */
         int32_t d = (int16_t)fetch16(c);
-        c.pc = pop32(s);
+        c.jump(pop32(s));
         s.a[7] += (uint32_t)d;
         return;
       }
-      case 0x4e75: c.pc = pop32(s); return;                         /* RTS */
+      case 0x4e75: c.jump(pop32(s)); return;                         /* RTS */
       case 0x4e76: if (s.sr & SR_V) raise_trap(c, VEC_TRAPV); return;
       case 0x4e77: {                                                /* RTR */
         uint16_t v = (uint16_t)rd(s, s.a[7], 2);
         s.a[7] += 2;
         s.sr = (uint16_t)((s.sr & 0xff00) | (v & 0x1f));
-        c.pc = pop32(s);
+        c.jump(pop32(s));
         return;
       }
       case 0x4e7a: case 0x4e7b: movec(c); return;
@@ -790,10 +798,11 @@ static void line5(ctx_t &c) {
   if (((op >> 6) & 3) == 3) {
     if (mode == 1) {                     /* DBcc */
       int16_t d = (int16_t)fetch16(c);
+      c.check_target(c.ipc + 2 + (uint32_t)(int32_t)d);
       if (cond_true(s.sr, cc)) return;
       uint16_t cnt = (uint16_t)(s.d[reg] - 1);
       s.d[reg] = (s.d[reg] & 0xffff0000) | cnt;
-      if (cnt != 0xffff) c.pc = c.ipc + 2 + (uint32_t)(int32_t)d;
+      if (cnt != 0xffff) c.jump(c.ipc + 2 + (uint32_t)(int32_t)d);
       return;
     }
     if (mode == 7 && reg >= 2 && reg <= 4) {   /* TRAPcc */
@@ -834,11 +843,13 @@ static void line6(ctx_t &c) {
   if (d == 0) d = (int16_t)fetch16(c);
   else if (d == -1) d = (int32_t)fetch32(c);
   if (cc == 1) {                         /* BSR */
+    c.check_target(base + (uint32_t)d);
     push32(s, c.pc);
-    c.pc = base + (uint32_t)d;
+    c.jump(base + (uint32_t)d);
     return;
   }
-  if (cond_true(s.sr, cc)) c.pc = base + (uint32_t)d;
+  c.check_target(base + (uint32_t)d);
+  if (cond_true(s.sr, cc)) c.jump(base + (uint32_t)d);
 }
 
 /* ---------------------------------------------------------------------------
