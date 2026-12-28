@@ -65,3 +65,29 @@ make
 
 Needs capstone (for trace disassembly). `tests/selftest.cc` is a smoke test of
 the interpreter on hand-encoded programs.
+
+## Acknowledgments
+We have no Quadra 800.  Most of what this simulator knows about one, beyond the
+manuals, was learned by other people, who spent years with the real hardware and
+shared the results.  Thank you to:
+
+- **QEMU's Quadra 800 machine** and its authors, above all Laurent Vivier and Mark
+  Cave-Ayland, with Hervé Poussineau, Fabrice Bellard, Jocelyn Mayer and Paul Brook
+  (CodeSourcery) for the devices in it.  The memory map, the interrupt wiring and
+  the SCSI, serial and VIA models follow theirs, and it was the reference for
+  how the ADB, Ethernet, sound and video hardware behaves.
+- **Previous** (Andreas Grabher and contributors), and the emulators its 68040 comes
+  from: **WinUAE** and UAE (Toni Wilen, Herman ten Brugge, Peter Keunecke), **Hatari**,
+  and **ARAnyM** (Milan Jurik), a reference for the 68040's behavior.
+- The **MESS** and **MAME** projects, whose wiki documents the EASC sound chip.
+- Al Kossow and **bitsavers.org**, with its mirrors, for the scanned National
+  Semiconductor and Pioneer manuals and the EASC page; the **Internet Archive** for
+  Apple's *Guide to the Macintosh Family Hardware* and old technical notes; and
+  **macdat.net** for Apple's developer notes.
+- Steve Chamberlin (*Big Mess o' Wires*) for writing up the ADB service request.
+- John R. Hauser for **Berkeley SoftFloat**, the FPU's arithmetic.
+- Rich Felker and the **musl** developers; the **libslirp** and **Capstone** developers.
+- The **Linux/m68k** and **Debian** m68k developers, whose systems we boot and test with.
+
+`THIRD_PARTY.md` lists the code taken from others, with its licenses, and
+`PROVENANCE.md` says how the rest was written.
