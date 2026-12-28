@@ -12,4 +12,14 @@
 uint32_t mode_page(bool disk, uint8_t page, uint8_t pc, uint64_t nblocks,
                    uint32_t block_size, uint8_t *p);
 
+enum class mode_sense_status { ok, invalid_field, saving_not_supported };
+
+/* Builds the parameter data for the MODE SENSE command in cdb.
+ * disk: a fixed disk, else a CD-ROM.  out: 1024 zeroed bytes.
+ * *len: the full length of the data, 0 on an error.  The caller cuts it to the
+ * allocation length and raises the check conditions. */
+mode_sense_status mode_sense(bool disk, bool writable, uint64_t nblocks,
+                             uint32_t block_size, const uint8_t *cdb,
+                             uint8_t *out, uint32_t *len);
+
 #endif

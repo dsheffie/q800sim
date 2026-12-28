@@ -132,3 +132,72 @@ uint32_t mode_page(bool disk, uint8_t page, uint8_t pc, uint64_t nblocks,
   }
   return length + 2u;
 }
+
+/* The MODE SENSE commands around the pages: X3T9.2/375R rev 10L, 8.2.10, 8.2.11 and
+ * 8.3.3; behavior cross-referenced with QEMU. */
+static const uint8_t MODE_SENSE_10 = 0x5a;
+static const uint8_t CDB1_DBD = 0x08;       /* disable block descriptors */
+static const uint8_t PC_SAVED = 3;
+static const uint8_t ALL_PAGES = 0x3f;
+static const uint8_t DEV_WP = 0x80;         /* table 154, write protected */
+static const uint32_t BLOCK_DESC_LEN = 8;
+
+mode_sense_status mode_sense(bool disk, bool writable, uint64_t nblocks,
+                             uint32_t block_size, const uint8_t *cdb,
+                             uint8_t *out, uint32_t *len) {
+  const bool ten = cdb[0] == MODE_SENSE_10;
+  const bool dbd = (cdb[1] & CDB1_DBD) != 0;
+  const uint8_t pc = cdb[2] >> 6;
+  const uint8_t page = cdb[2] & 0x3f;
+  const uint32_t header_len = ten ? 8 : 4;
+  const uint32_t desc_len = (disk && !dbd && nblocks != 0) ? BLOCK_DESC_LEN : 0;
+  const uint8_t dev_specific = (disk && !writable) ? DEV_WP : 0;
+
+  *len = 0;
+  if(pc == PC_SAVED) {
+    return mode_sense_status::saving_not_supported;
+  }
+
+  uint32_t n = header_len;
+  if(desc_len != 0) {
+    /* Bytes 0 (density) and 4 (reserved) stay 0.  A count of 0 means "all the
+     * remaining blocks", so it is also right for a count too big to state. */
+    put24(out + n + 1, nblocks <= 0xffffff ? static_cast<uint32_t>(nblocks) : 0);
+    put24(out + n + 5, block_size);
+    n += desc_len;
+  }
+
+  if(page == ALL_PAGES) {
+    for(uint8_t p = 1; p < ALL_PAGES; p++) {
+      n += mode_page(disk, p, pc, nblocks, block_size, out + n);
+    }
+    /* Page 0 is vendor-specific, and the one page that goes out of order: last. */
+    n += mode_page(disk, 0, pc, nblocks, block_size, out + n);
+  }
+  else {
+    const uint32_t page_len = mode_page(disk, page, pc, nblocks, block_size, out + n);
+    if(page_len == 0) {
+      return mode_sense_status::invalid_field;
+    }
+    n += page_len;
+  }
+
+  /* The mode data length does not count itself.  Medium type stays 0. */
+  if(ten) {
+    out[0] = static_cast<uint8_t>((n - 2) >> 8);
+    out[1] = static_cast<uint8_t>(n - 2);
+    out[3] = dev_specific;
+    out[7] = static_cast<uint8_t>(desc_len);
+  }
+  else {
+    /* The one-byte length cannot describe more; 8.2.10 makes this an error. */
+    if(n > 256) {
+      return mode_sense_status::invalid_field;
+    }
+    out[0] = static_cast<uint8_t>(n - 1);
+    out[2] = dev_specific;
+    out[3] = static_cast<uint8_t>(desc_len);
+  }
+  *len = n;
+  return mode_sense_status::ok;
+}
