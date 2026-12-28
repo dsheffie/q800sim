@@ -55,9 +55,11 @@ def main():
         b0 = g.read(512)
         if b0[:2] != b'ER' or struct.unpack('>H', b0[2:4])[0] != 512:
             sys.exit(f'{donor}: not a 512-byte Apple-partitioned disk')
-        drv = [e for _, e in pmap(g) if ptype(e).startswith(b'Apple_Driver')]
+        ddblock = struct.unpack('>I', b0[18:22])[0]   # the one block 0 has the ROM load
+        drv = [e for _, e in pmap(g) if ptype(e).startswith(b'Apple_Driver')
+               and start_size(e)[0] == ddblock]
         if not drv:
-            sys.exit(f'{donor}: no Apple_Driver partition')
+            sys.exit(f'{donor}: no Apple_Driver partition at block {ddblock}')
         dent = drv[0]
         dstart, dsize = start_size(dent)
         g.seek(dstart * 512)
