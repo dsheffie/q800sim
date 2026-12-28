@@ -11,7 +11,8 @@
  * FIFO and memory through the pseudo-DMA window (0x50010100), paced by DRQ
  * (VIA2 CA2); the chip's interrupt is VIA2 CB2. Registers are 16 bytes apart.
  * Built from ss10sim's port of the DMA host (esp.cc there), with qemu's PDMA
- * callbacks reimplemented. Targets complete synchronously. */
+ * callbacks reimplemented. Targets complete synchronously.
+ * qemu's esp.c is under the MIT license: THIRD_PARTY.md. */
 class esp_t {
 public:
   scsi_dev_t *scsi[8] = {nullptr};

@@ -415,7 +415,7 @@ static int d_ilogb(uint64_t d) {
   return (63 - __builtin_clzll(d & D_FRAC)) - 1074;
 }
 
-/* FSCALE's dst * 2^n, rounded once (musl's scalbn steps: the intermediate
+/* FSCALE's dst * 2^n, rounded once (musl's scalbn steps, MIT license, THIRD_PARTY.md: the intermediate
  * products are exact, or far enough below the final one) */
 static uint64_t sf_scalbn(state_t &s, uint64_t y, int n) {
   float64_t v = F(y);

@@ -174,7 +174,7 @@ bool q800_t::read(uint32_t pa, int size, uint32_t &v) {
   }
   if (pa >= IO_BASE && pa < IO_END) return io_read(pa & (IO_SLICE - 1), size, v);
   if (pa == MACHINE_ID_ADDR && size == 4) { v = MACHINE_ID; return true; }
-  if (pa >= VRAM_BASE && pa + size <= VRAM_BASE + VRAM_SIZE) { v = be(vram.data() + (pa - VRAM_BASE), size); return true; }
+  if (pa >= VRAM_BASE && pa <= VRAM_BASE + VRAM_SIZE - size) { v = be(vram.data() + (pa - VRAM_BASE), size); return true; }
   if (pa >= DAFB_BASE && pa < DAFB_BASE + 0x1000) { v = dafb.read(pa - DAFB_BASE, size); return true; }
   if (trace_unmapped) fprintf(stderr, "bus error: read %d at %08x (pc %08x)\n", size, pa, cpu->pc);
   return false;
@@ -193,7 +193,7 @@ bool q800_t::write(uint32_t pa, int size, uint32_t v) {
     return !rom.empty() || fake_rom;      /* read-only */
   if (pa >= IO_BASE && pa < IO_END) return io_write(pa & (IO_SLICE - 1), size, v);
   if (pa == MACHINE_ID_ADDR) return true;
-  if (pa >= VRAM_BASE && pa + size <= VRAM_BASE + VRAM_SIZE) { put_be(vram.data() + (pa - VRAM_BASE), size, v); return true; }
+  if (pa >= VRAM_BASE && pa <= VRAM_BASE + VRAM_SIZE - size) { put_be(vram.data() + (pa - VRAM_BASE), size, v); return true; }
   if (pa >= DAFB_BASE && pa < DAFB_BASE + 0x1000) { dafb.write(pa - DAFB_BASE, size, v); irq_dirty = true; return true; }
   if (trace_unmapped) fprintf(stderr, "bus error: write %d at %08x (pc %08x)\n", size, pa, cpu->pc);
   return false;
@@ -445,22 +445,18 @@ static int clone_disk(const char *src, const char *dst) {
 #endif
 }
 
-static const uint32_t CKPT_MAGIC = 0x51383036;   /* "Q806": a pending trace and FP frame */
-static const uint32_t CKPT_MAGIC_V5 = 0x51383035; /* "Q805": the ASC */
-static const uint32_t CKPT_MAGIC_V4 = 0x51383034; /* "Q804": DJMEMC, ADB devices */
-static const uint32_t CKPT_MAGIC_V3 = 0x51383033; /* "Q803": the DAFB model */
-static const uint32_t CKPT_MAGIC_V2 = 0x51383032; /* "Q802": adds the SONIC */
-static const uint32_t CKPT_MAGIC_V1 = 0x51383031; /* "Q801" */
+static const uint32_t CKPT_MAGIC = 0x51383037;   /* "Q807": the new ADB, SONIC and ASC models */
 
-template <class A> static void ckpt_machine(A &x, q800_t &m, uint32_t magic) {
+template <class A> static void ckpt_machine(A &x, q800_t &m) {
   m.cpu->ckpt(x);
   uint32_t rs = m.ram_size;
   x.io(rs);
   if (rs != m.ram_size) throw std::runtime_error("RAM size differs from --ram");
   x.raw(m.ram, m.ram_size);
   x.io(m.vram);
-  if (magic == CKPT_MAGIC || magic == CKPT_MAGIC_V5 || magic == CKPT_MAGIC_V4 || magic == CKPT_MAGIC_V3) { m.dafb.ckpt(x); x.io(m.via1.adb_byte_ns); x.io(m.via1.adb_sr_due); x.io(m.esp.sel_timeout_model); x.io(m.esp.sel_due); x.io(m.esp.connected); }
-  else x.io(m.dafb.regs);
+  m.dafb.ckpt(x);
+  x.io(m.via1.adb_byte_ns); x.io(m.via1.adb_sr_due);
+  x.io(m.esp.sel_timeout_model); x.io(m.esp.sel_due); x.io(m.esp.connected);
   x.io(m.rom);
   x.io(m.fake_rom);
   x.io(m.idle);
@@ -469,10 +465,12 @@ template <class A> static void ckpt_machine(A &x, q800_t &m, uint32_t magic) {
   m.via1.ckpt(x);
   m.via2.ckpt(x);
   m.esp.ckpt(x);
-  if (magic != CKPT_MAGIC_V1) m.sonic.ckpt(x);
-  if (magic == CKPT_MAGIC || magic == CKPT_MAGIC_V5 || magic == CKPT_MAGIC_V4) { x.io(m.djmemc); m.via1.ckpt_adb(x); }
-  if (magic == CKPT_MAGIC || magic == CKPT_MAGIC_V5) { x.io(m.asc.s); x.io(m.asc_irq_prev); }
-  if (magic == CKPT_MAGIC) { state_t &s = *m.cpu; x.io(s.trace_pend); x.io(s.trace_ipc); x.io(s.fp_pend); x.io(s.fp_cmd); x.io(s.fp_opnd); x.io(s.fp_dst); }
+  m.sonic.ckpt(x);
+  x.io(m.djmemc);
+  m.via1.ckpt_adb(x);
+  x.io(m.asc.s); x.io(m.asc_irq_prev);
+  state_t &s = *m.cpu;
+  x.io(s.trace_pend); x.io(s.trace_ipc); x.io(s.fp_pend); x.io(s.fp_cmd); x.io(s.fp_opnd); x.io(s.fp_dst);
 }
 
 bool q800_t::save_checkpoint(const std::string &path) {
@@ -482,7 +480,7 @@ bool q800_t::save_checkpoint(const std::string &path) {
     ckpt_out x(f);
     uint32_t magic = CKPT_MAGIC;
     x.io(magic);
-    ckpt_machine(x, *this, magic);
+    ckpt_machine(x, *this);
   } catch (std::exception &e) {
     fprintf(stderr, "%s: %s\n", path.c_str(), e.what());
     fclose(f);
@@ -507,8 +505,8 @@ bool q800_t::restore_checkpoint(const std::string &path) {
     ckpt_in x(f);
     uint32_t magic;
     x.io(magic);
-    if (magic != CKPT_MAGIC && magic != CKPT_MAGIC_V5 && magic != CKPT_MAGIC_V4 && magic != CKPT_MAGIC_V3 && magic != CKPT_MAGIC_V2 && magic != CKPT_MAGIC_V1) throw std::runtime_error("not a q800sim checkpoint");
-    ckpt_machine(x, *this, magic);
+    if (magic != CKPT_MAGIC) throw std::runtime_error("not a checkpoint of this version of q800sim: make it again");
+    ckpt_machine(x, *this);
   } catch (std::exception &e) {
     fprintf(stderr, "%s: %s\n", path.c_str(), e.what());
     fclose(f);

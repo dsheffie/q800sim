@@ -1,7 +1,8 @@
 /* The Quadra 800 ESP (see esp.hh): qemu 8.2 hw/scsi/esp.c for a host without
  * a DMA engine, function for function. ss10sim's port supplied the shared
  * state machine; the pseudo-DMA paths (pdma callbacks, DRQ) follow qemu's
- * handling of dma_memory_read == NULL. */
+ * handling of dma_memory_read == NULL. qemu's esp.c is under the MIT license:
+ * THIRD_PARTY.md. */
 #include <algorithm>
 #include <cstdio>
 #include <cstring>

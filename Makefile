@@ -1,6 +1,6 @@
 UNAME_S = $(shell uname -s)
 
-OBJ = main.o cpu.o ops.o fpu.o disasm.o q800.o dafb.o asc.o via.o escc.o esp.o scsi.o sonic.o net.o uisa_mode.o
+OBJ = main.o cpu.o ops.o fpu.o disasm.o q800.o dafb.o asc.o mode_page.o via.o escc.o esp.o scsi.o sonic.o net.o uisa_mode.o
 
 # the uisa engine (--engine uisa): built from a uisa checkout whose generated
 # tables exist (run `make` there first); without one, --engine uisa is refused

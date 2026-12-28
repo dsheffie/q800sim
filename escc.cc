@@ -1,5 +1,6 @@
 /* Zilog 85C30 ESCC (see escc.hh); the state machine follows qemu's escc.c,
- * reimplemented in ss10sim and carried over here. */
+ * reimplemented in ss10sim and carried over here. qemu's is under the MIT
+ * license: THIRD_PARTY.md. */
 #include <cstdio>
 #include "escc.hh"
 

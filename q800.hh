@@ -16,7 +16,7 @@
  * interrupt wiring follow qemu's q800 machine (hw/m68k/q800.c, q800-glue.c)
  * so the simulator can be diffed against
  *   qemu-system-m68k -M q800
- * (behavior re-implemented from qemu's sources, not copied):
+ * (q800.c is under the MIT license: THIRD_PARTY.md):
  *   0x00000000  RAM (up to 1 GiB; unpopulated RAM space reads 0)
  *   0x40000000  ROM alias, 0x40800000 ROM (1 MiB)
  *   0x50000000  I/O, 256 KiB, mirrored through 0x53ffffff:

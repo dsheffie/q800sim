@@ -5,8 +5,8 @@ readable 68040 interpreter meant to be the golden reference for the
 [uisa](https://github.com/dsheffie/uisa) micro-engine and its RTL, plus the
 Quadra 800 machine around it. It follows the shape of
 [ss10sim](https://github.com/dsheffie/ss10sim): the address map and device
-behavior follow qemu's `q800` machine (reimplemented, not copied), so runs can
-be diffed against `qemu-system-m68k -M q800`.
+behavior follow qemu's `q800` machine, some of it ported from qemu's sources
+(`THIRD_PARTY.md`), so runs can be diffed against `qemu-system-m68k -M q800`.
 
 No ISS speed optimizations beyond what the 68040 itself has: every instruction
 is decoded from its opword each time it runs; translations are cached in a

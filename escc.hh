@@ -8,7 +8,8 @@
  * without its Sun keyboard and mouse). On the Quadra the two channels are
  * laid out with the bits swapped relative to a Sun: +0 B control, +2 A
  * control, +4 B data, +6 A data. chn[0] = B, chn[1] = A; channel A (the modem
- * port, Linux ttyS0) is the console. */
+ * port, Linux ttyS0) is the console. qemu's escc.c is under the MIT license:
+ * THIRD_PARTY.md. */
 class escc_t {
 public:
   struct chn_t {
