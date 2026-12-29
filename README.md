@@ -19,9 +19,8 @@ TLB that behaves like the 68040's ATC.
   restart the instruction, as qemu does), interrupts, STOP, trace (T1).
 - FPU: as a 68040's, the transcendentals, FMOD / FREM and packed decimal trap
   to the system's software (vectors 11 and 55, with FSAVE's frames), which
-  Linux and the Mac ROM bring. The rest is in "hardware", with the arithmetic
-  in double precision (SoftFloat): exact for single/double work, not for
-  extended intermediates.
+  Linux and the Mac ROM bring. The rest is in "hardware", in extended
+  precision (`fx80.hh`), rounded as the FPCR or the instruction says.
 - Machine: RAM, ROM, the mirrored I/O window, the glue's interrupt levels,
   VIA1 (timers, 60 Hz/1 Hz ticks, RTC/PRAM, ADB with no devices), VIA2, the
   SCC (console on channel A), the 53C96 ESP SCSI controller with pseudo-DMA
@@ -85,7 +84,7 @@ shared the results.  Thank you to:
   Apple's *Guide to the Macintosh Family Hardware* and old technical notes; and
   **macdat.net** for Apple's developer notes.
 - Steve Chamberlin (*Big Mess o' Wires*) for writing up the ADB service request.
-- John R. Hauser for **Berkeley SoftFloat**, the FPU's arithmetic.
+- John R. Hauser for **Berkeley SoftFloat**, the FPU's arithmetic until it moved to extended precision.
 - Rich Felker and the **musl** developers; the **libslirp** and **Capstone** developers.
 - The **Linux/m68k** and **Debian** m68k developers, whose systems we boot and test with.
 

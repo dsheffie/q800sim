@@ -1,5 +1,6 @@
 #ifndef __CPU_HH__
 #define __CPU_HH__
+#include "fx80.hh"
 #include <cstdint>
 #include <cstdio>
 #include <map>
@@ -56,11 +57,7 @@ enum : uint16_t {
   SR_I = 0x0700, SR_M = 0x1000, SR_S = 0x2000, SR_T0 = 0x4000, SR_T1 = 0x8000
 };
 
-/* 80-bit extended value of an FP register */
-struct fpx_t {
-  uint16_t se = 0;     /* sign and 15-bit exponent */
-  uint64_t m = 0;      /* explicit-integer-bit mantissa */
-};
+using fpx_t = fx80::num_t;     /* an FP register */
 
 class state_t {
 public:

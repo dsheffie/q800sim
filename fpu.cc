@@ -1,30 +1,12 @@
-/* 68040 FPU (68881 instruction set, all of it in "hardware", as qemu does, so
- * the 68040 floating-point software package is never entered).
+/* The FPU: a 68040's, computing in extended precision. Registers hold 80 bits
+ * and every result is rounded once, at the FPCR's precision or the
+ * instruction's (FS* / FD*), whose exponent range applies too: fx80.hh.
+ * Loads of single and double are exact, FMOVE.X and FMOVEM.X move the bits.
+ * NaN operands follow the 68881's rules, applied here before the arithmetic;
+ * the default NaN is all ones. UNFL is set for a result that is tiny before
+ * rounding, exact or not. Denormalized and unnormalized extended operands,
+ * which a 68040 gives to its software (vector 55), are computed here.
  *
- * Extended precision is done as double, as DEC's FX!32 did for the x87: not
- * faithful to a 68040, but enough for nearly all software. Registers keep
- * the 80-bit format, but every value in them is a double. The arithmetic is
- * Berkeley SoftFloat-3's binary64 (the softfloat submodule: portable, so
- * the reference does not depend on the host's FPU or compiler), under the
- * FPCR's rounding mode; the FPCR's single precision (and the FS* forms)
- * round the double result to single. Every extended operand is rounded to a
- * double when it is loaded: FMOVE.X and an X-format source to nearest,
- * FMOVEM.X with the FPCR's rounding mode; neither touches the FPSR.
- *
- * NaNs follow the 68881 (MC68881UM sec. 4 / 6), applied here before SoftFloat
- * is called (SoftFloat never sees a NaN operand, so its NaN specialization
- * does not matter):
- *  - an operation with a NaN operand returns it, quieted (fraction MSB set),
- *    sign and payload kept; with two, the destination's; a signalling one
- *    sets SNAN;
- *  - an invalid operation (OPERR) returns the default NaN, all ones
- *    (0x7fffffffffffffff as a double);
- *  - conversions between extended, double and single keep the sign and the
- *    upper payload bits; loads keep a signalling NaN signalling (the
- *    operation that uses it quiets it).
- * Exception status: OPERR, OVFL, DZ and INEX2 from SoftFloat's flags; UNFL
- * when a rounding step's result is tiny (below the smallest normal, tininess
- * before rounding), exact or not -- the accrued AUNFL needs INEX2 as well.
  * The condition codes, quotient byte and the exception status / accrued bits
  * are maintained; enabled FP exception traps are not taken. The
  * transcendentals, FMOD / FREM and packed decimal trap to the system's
@@ -35,9 +17,6 @@
 #include <cstdio>
 #include <cstring>
 #include "cpu_int.hh"
-extern "C" {
-#include "softfloat.h"
-}
 
 bool cond_true(uint16_t sr, int cc);
 
@@ -49,47 +28,31 @@ enum : uint32_t {
   FPSR_A_INEX = 1u << 3,
 };
 
-/* ---------------------------------------------------------------------------
- * doubles as bit patterns
- * ------------------------------------------------------------------------- */
-
-static const uint64_t D_SIGN = 0x8000000000000000ull, D_INF = 0x7ff0000000000000ull,
-  D_QBIT = 0x0008000000000000ull, D_FRAC = 0x000fffffffffffffull, D_DNAN = 0x7fffffffffffffffull;
-static bool d_nan(uint64_t x) { return (x & ~D_SIGN) > D_INF; }
-static bool d_snan(uint64_t x) { return d_nan(x) && !(x & D_QBIT); }
-static bool d_inf(uint64_t x) { return (x & ~D_SIGN) == D_INF; }
-static bool d_zero(uint64_t x) { return (x & ~D_SIGN) == 0; }
-static int d_exp(uint64_t x) { return (int)(x >> 52) & 0x7ff; }
-static float64_t F(uint64_t x) { float64_t f; f.v = x; return f; }
-static float32_t F32(uint32_t x) { float32_t f; f.v = x; return f; }
-static uint64_t pow2(int k) { return (uint64_t)(0x3ff + k) << 52; }   /* 2^k, -1022 <= k <= 1023 */
+static const uint64_t X_QBIT = 1ull << 62;
+static bool x_snan(const fpx_t &x) { return fx80::is_nan(x) && !(x.m & X_QBIT); }
 
 /* ---------------------------------------------------------------------------
  * FPSR bookkeeping
  * ------------------------------------------------------------------------- */
 
-static void set_cc(state_t &s, uint64_t r) {
+static void set_cc(state_t &s, const fpx_t &r) {
   s.fpsr &= ~(FPSR_N | FPSR_Z | FPSR_I | FPSR_NAN);
-  if (r & D_SIGN) s.fpsr |= FPSR_N;
-  if (d_nan(r)) s.fpsr |= FPSR_NAN;
-  else if (d_inf(r)) s.fpsr |= FPSR_I;
-  else if (d_zero(r)) s.fpsr |= FPSR_Z;
+  if (fx80::neg(r)) s.fpsr |= FPSR_N;
+  if (fx80::is_nan(r)) s.fpsr |= FPSR_NAN;
+  else if (fx80::is_inf(r)) s.fpsr |= FPSR_I;
+  else if (fx80::is_zero(r)) s.fpsr |= FPSR_Z;
 }
 
 static void begin_op(state_t &s) {
   s.fpsr &= ~0xff00u;                     /* exception status is per instruction */
-  softfloat_exceptionFlags = 0;
-  softfloat_roundingMode = (uint_fast8_t)((s.fpcr >> 4) & 3);   /* RN RZ RM RP: SoftFloat's order */
-  softfloat_detectTininess = softfloat_tininess_beforeRounding;
+}
+static int rmode(const state_t &s) { return (s.fpcr >> 4) & 3; }
+static int rprec(const state_t &s) {      /* 0 extended, 1 single, 2 double */
+  int p = (s.fpcr >> 6) & 3;
+  return p == 3 ? 2 : p;                  /* (3 acts as double: FPSP round.S) */
 }
 
 static void end_op(state_t &s) {
-  uint_fast8_t f = softfloat_exceptionFlags;
-  if (f & softfloat_flag_invalid) s.fpsr |= FPSR_OPERR;
-  if (f & softfloat_flag_overflow) s.fpsr |= FPSR_OVFL;
-  if (f & softfloat_flag_underflow) s.fpsr |= FPSR_UNFL;
-  if (f & softfloat_flag_infinite) s.fpsr |= FPSR_DZ;
-  if (f & softfloat_flag_inexact) s.fpsr |= FPSR_INEX2;
   /* accrued bits */
   if (s.fpsr & (FPSR_BSUN | FPSR_SNAN | FPSR_OPERR)) s.fpsr |= FPSR_A_IOP;
   if (s.fpsr & FPSR_OVFL) s.fpsr |= FPSR_A_OVFL;
@@ -98,96 +61,18 @@ static void end_op(state_t &s) {
   if (s.fpsr & (FPSR_INEX1 | FPSR_INEX2 | FPSR_OVFL)) s.fpsr |= FPSR_A_INEX;
 }
 
-/* UNFL for a rounding step's tiny result, exact ones included (SoftFloat
- * raises underflow only when the result is also inexact) */
-static uint64_t tiny_d(state_t &s, float64_t r) {
-  if (d_exp(r.v) == 0 && (r.v & D_FRAC)) s.fpsr |= FPSR_UNFL;
-  return r.v;
-}
-static float32_t tiny_s(state_t &s, float32_t r) {
-  if (((r.v >> 23) & 0xff) == 0 && (r.v & 0x7fffff)) s.fpsr |= FPSR_UNFL;
-  return r;
-}
-
 /* NaN operands (the 68881's rules): one is returned, quieted */
-static uint64_t nan1(state_t &s, uint64_t x) {
-  if (d_snan(x)) s.fpsr |= FPSR_SNAN;
-  return x | D_QBIT;
-}
-static uint64_t nan2(state_t &s, uint64_t dst, uint64_t src) {
-  if (d_snan(dst) || d_snan(src)) s.fpsr |= FPSR_SNAN;
-  return (d_nan(dst) ? dst : src) | D_QBIT;
-}
-/* a NaN SoftFloat made from non-NaN operands (an invalid operation): the
- * 68881's default NaN */
-static uint64_t dnan(uint64_t r) { return d_nan(r) ? D_DNAN : r; }
-
-/* round to the FPCR's precision, or a forced single/double one (a NaN is
- * left as it is) */
-static uint64_t round_prec(state_t &s, uint64_t r, int prec) {
-  if (prec != 1 || d_nan(r)) return r;
-  return f32_to_f64(tiny_s(s, f64_to_f32(F(r)))).v;
-}
-
-/* ---------------------------------------------------------------------------
- * extended / single <-> double (no flags: loads and stores of operands)
- * ------------------------------------------------------------------------- */
-
-/* an 80-bit image to a double, rounded once in mode rm (unnormals and
- * denormals normalized first; values far below the double range clamped to
- * one that rounds the same way). A NaN keeps its sign and its payload's
- * upper 52 bits (a payload only below them becomes 1: still a NaN) */
-static uint64_t to_d(const fpx_t &x, int rm) {
-  uint64_t sign = (x.se & 0x8000) ? D_SIGN : 0;
-  int e = x.se & 0x7fff;
-  if (e == 0x7fff) {
-    if (!(x.m << 1)) return sign | D_INF;
-    uint64_t f = (x.m >> 11) & D_FRAC;
-    return sign | D_INF | (f ? f : 1);
-  }
-  if (x.m == 0) return sign;
-  int lz = __builtin_clzll(x.m);
-  uint64_t m = x.m << lz;
-  int ex = e - lz;
-  if (ex < 1) { ex = 1; m = 1ull << 63; }
-  extFloat80_t a;
-  a.signExp = (uint16_t)((x.se & 0x8000) | ex);
-  a.signif = m;
-  uint_fast8_t f = softfloat_exceptionFlags, mode = softfloat_roundingMode;
-  softfloat_roundingMode = (uint_fast8_t)rm;
-  uint64_t r = extF80_to_f64(a).v;
-  softfloat_exceptionFlags = f;
-  softfloat_roundingMode = mode;
-  return r;
-}
-
-/* a double to the 80-bit format, exactly (a NaN's fraction is its upper
- * payload, zeros below) */
-static fpx_t from_d(uint64_t d) {
-  fpx_t x;
-  uint16_t sg = (d & D_SIGN) ? 0x8000 : 0;
-  int e = d_exp(d);
-  uint64_t f = d & D_FRAC;
-  if (e == 0x7ff) { x.se = (uint16_t)(sg | 0x7fff); x.m = f ? (1ull << 63) | (f << 11) : 0; return x; }
-  if (e == 0 && f == 0) { x.se = sg; x.m = 0; return x; }
-  if (e != 0) { x.se = (uint16_t)(sg | (e - 1023 + 16383)); x.m = (1ull << 63) | (f << 11); return x; }
-  int lz = __builtin_clzll(f);
-  x.m = f << lz;
-  x.se = (uint16_t)(sg | (16383 - 1011 - lz));
+static fpx_t nan1(state_t &s, fpx_t x) {
+  if (x_snan(x)) s.fpsr |= FPSR_SNAN;
+  x.m |= X_QBIT;
   return x;
 }
-
-/* single to double, exactly (a signalling NaN stays signalling) */
-static uint64_t s_to_d(uint32_t v) {
-  if ((v & 0x7f800000u) == 0x7f800000u && (v & 0x7fffff))
-    return ((uint64_t)(v >> 31) << 63) | D_INF | ((uint64_t)(v & 0x7fffff) << 29);
-  uint_fast8_t f = softfloat_exceptionFlags;
-  uint64_t r = f32_to_f64(F32(v)).v;
-  softfloat_exceptionFlags = f;
+static fpx_t nan2(state_t &s, const fpx_t &dst, const fpx_t &src) {
+  if (x_snan(dst) || x_snan(src)) s.fpsr |= FPSR_SNAN;
+  fpx_t r = fx80::is_nan(dst) ? dst : src;
+  r.m |= X_QBIT;
   return r;
 }
-
-static uint64_t i_to_d(int32_t v) { return i32_to_f64(v).v; }
 
 /* ---------------------------------------------------------------------------
  * operands
@@ -197,45 +82,45 @@ static const int fmt_size[8] = {4, 4, 12, 12, 2, 8, 1, 0};
 
 /* the source operand; ea: its address (0: a register or immediate); a packed
  * decimal one (format 3) goes to pk */
-static uint64_t load_src(ctx_t &c, int fmt, int mode, int reg, uint32_t &ea, uint32_t pk[3]) {
+static fpx_t load_src(ctx_t &c, int fmt, int mode, int reg, uint32_t &ea, uint32_t pk[3]) {
   state_t &s = c.s;
   int size = fmt_size[fmt];
   if (mode == 0) {                        /* Dn: L, S, W, B only */
     uint32_t v = s.d[reg];
     switch (fmt) {
-      case 0: return i_to_d((int32_t)v);
-      case 1: return s_to_d(v);
-      case 4: return i_to_d((int16_t)v);
-      case 6: return i_to_d((int8_t)v);
+      case 0: return fx80::from_i32((int32_t)v);
+      case 1: return fx80::from_s(v);
+      case 4: return fx80::from_i32((int16_t)v);
+      case 6: return fx80::from_i32((int8_t)v);
     }
     raise(c, VEC_LINE_F);
   }
-  if (mode == 1) raise(c, VEC_LINE_F);
+  if (mode == 1 || (mode == 7 && reg > 4)) raise(c, VEC_LINE_F);
   if (mode == 7 && reg == 4) {            /* immediate */
     uint8_t b[12];
     for (int i = 0; i < size; i += 2) { uint16_t w = fetch16(c); b[i] = (uint8_t)(w >> 8); b[i + 1] = (uint8_t)w; }
     if (fmt == 6) { b[0] = b[1]; }
     auto be = [&](int o, int n) { uint64_t v = 0; for (int i = 0; i < n; i++) v = (v << 8) | b[o + i]; return v; };
     switch (fmt) {
-      case 0: return i_to_d((int32_t)be(0, 4));
-      case 1: return s_to_d((uint32_t)be(0, 4));
-      case 2: { fpx_t x; x.se = (uint16_t)be(0, 2); x.m = be(4, 8); return to_d(x, 0); }
-      case 3: for (int i = 0; i < 3; i++) pk[i] = (uint32_t)be(4 * i, 4); return 0;
-      case 4: return i_to_d((int16_t)be(0, 2));
-      case 5: return be(0, 8);
-      case 6: return i_to_d((int8_t)b[0]);
+      case 0: return fx80::from_i32((int32_t)be(0, 4));
+      case 1: return fx80::from_s((uint32_t)be(0, 4));
+      case 2: { fpx_t x; x.se = (uint16_t)be(0, 2); x.m = be(4, 8); return x; }
+      case 3: for (int i = 0; i < 3; i++) pk[i] = (uint32_t)be(4 * i, 4); return fpx_t();
+      case 4: return fx80::from_i32((int16_t)be(0, 2));
+      case 5: return fx80::from_d(be(0, 8));
+      case 6: return fx80::from_i32((int8_t)b[0]);
     }
   }
   ea_t e = decode_ea(c, mode, reg, size == 12 ? 12 : size);
   uint32_t a = ea = e.addr;
   switch (fmt) {
-    case 0: return i_to_d((int32_t)rd(s, a, 4));
-    case 1: return s_to_d(rd(s, a, 4));
-    case 2: { fpx_t x; x.se = (uint16_t)(rd(s, a, 4) >> 16); x.m = ((uint64_t)rd(s, a + 4, 4) << 32) | rd(s, a + 8, 4); return to_d(x, 0); }
-    case 3: for (int i = 0; i < 3; i++) pk[i] = rd(s, a + 4 * i, 4); return 0;
-    case 4: return i_to_d((int16_t)rd(s, a, 2));
-    case 5: return ((uint64_t)rd(s, a, 4) << 32) | rd(s, a + 4, 4);
-    case 6: return i_to_d((int8_t)rd(s, a, 1));
+    case 0: return fx80::from_i32((int32_t)rd(s, a, 4));
+    case 1: return fx80::from_s(rd(s, a, 4));
+    case 2: { fpx_t x; x.se = (uint16_t)(rd(s, a, 4) >> 16); x.m = ((uint64_t)rd(s, a + 4, 4) << 32) | rd(s, a + 8, 4); return x; }
+    case 3: for (int i = 0; i < 3; i++) pk[i] = rd(s, a + 4 * i, 4); return fpx_t();
+    case 4: return fx80::from_i32((int16_t)rd(s, a, 2));
+    case 5: { uint64_t hi = rd(s, a, 4); return fx80::from_d((hi << 32) | rd(s, a + 4, 4)); }
+    case 6: return fx80::from_i32((int8_t)rd(s, a, 1));
   }
   raise(c, VEC_LINE_F);
 }
@@ -243,47 +128,47 @@ static uint64_t load_src(ctx_t &c, int fmt, int mode, int reg, uint32_t &ea, uin
 /* round to an integer the FPCR's way and saturate (OPERR on overflow); a NaN
  * writes the top bits of its (quieted) significand: OPERR for a quiet one,
  * SNAN for a signalling one (MC68881UM 6.1.2 / 6.1.3) */
-static int64_t to_int(state_t &s, uint64_t v, int64_t lo, int64_t hi, int bits) {
-  if (d_nan(v)) {
-    if (!d_snan(v)) s.fpsr |= FPSR_OPERR;
-    fpx_t x = from_d(nan1(s, v));
-    return (int64_t)(x.m >> (64 - bits));
+static int64_t to_int(state_t &s, const fpx_t &v, int64_t lo, int64_t hi, int bits) {
+  if (fx80::is_nan(v)) {
+    if (!x_snan(v)) s.fpsr |= FPSR_OPERR;
+    return (int64_t)(nan1(s, v).m >> (64 - bits));
   }
-  bool neg = v & D_SIGN;
-  if (d_inf(v) || d_exp(v) >= 1023 + 62) {   /* |v| >= 2^62: integral, out of range */
+  uint32_t fl = 0;
+  fpx_t r = fx80::rint(v, rmode(s), fl);
+  int e = fx80::expo(r) - 16383;          /* |r| < 2^(e + 1), normalized */
+  int64_t n = 0;
+  if (e >= 32) n = fx80::neg(r) ? INT64_MIN : INT64_MAX;   /* an infinity too */
+  else if (r.m) n = (int64_t)(r.m >> (63 - e)) * (fx80::neg(r) ? -1 : 1);
+  if (n < lo || n > hi) {                 /* OPERR alone */
     s.fpsr |= FPSR_OPERR;
-    return neg ? lo : hi;
+    return n < lo ? lo : hi;
   }
-  float64_t r = f64_roundToInt(F(v), softfloat_roundingMode, true);   /* INEX2 when it changed */
-  int64_t n = f64_to_i64(r, softfloat_round_minMag, false);           /* exact */
-  if (n < lo) { s.fpsr |= FPSR_OPERR; return lo; }
-  if (n > hi) { s.fpsr |= FPSR_OPERR; return hi; }
+  s.fpsr |= fl;
   return n;
 }
 
 /* FMOVE FPn,<ea> */
-static void store_dst(ctx_t &c, int fmt, int mode, int reg, uint64_t v) {
+static void store_dst(ctx_t &c, int fmt, int mode, int reg, fpx_t v) {
   state_t &s = c.s;
   begin_op(s);
-  uint32_t w32 = 0;
+  uint32_t w32 = 0, fl = 0;
+  uint64_t w64 = 0;
   bool have32 = true;
   switch (fmt) {
     case 0: w32 = (uint32_t)to_int(s, v, INT32_MIN, INT32_MAX, 32); break;
-    case 1:
-      if (d_nan(v)) {                     /* truncated: sign and upper payload, quieted */
-        uint64_t q = nan1(s, v);
-        w32 = (uint32_t)((q >> 63) << 31) | 0x7f800000u | (uint32_t)((q & D_FRAC) >> 29);
-      } else {
-        w32 = tiny_s(s, f64_to_f32(F(v))).v;
-      }
-      break;
     case 4: w32 = (uint32_t)(uint16_t)to_int(s, v, INT16_MIN, INT16_MAX, 16); break;
     case 6: w32 = (uint32_t)(uint8_t)to_int(s, v, INT8_MIN, INT8_MAX, 8); break;
-    default:
-      have32 = false;
-      if ((fmt == 2 || fmt == 5) && d_nan(v)) v = nan1(s, v);
+    default: {                            /* single, double, extended; a NaN truncated */
+      int prec = fmt == 1 ? fx80::P_S : fmt == 5 ? fx80::P_D : fx80::P_X;
+      if (fx80::is_nan(v)) v = nan1(s, v);
+      else v = fx80::round(v, prec, prec, rmode(s), fl);   /* (an unnormal is normalized) */
+      have32 = fmt == 1;
+      if (fmt == 1) w32 = fx80::to_s(v);
+      else w64 = fx80::to_d(v);
       break;
+    }
   }
+  s.fpsr |= fl;
   end_op(s);
   if (mode == 0) {
     if (!have32) raise(c, VEC_LINE_F);
@@ -296,139 +181,46 @@ static void store_dst(ctx_t &c, int fmt, int mode, int reg, uint64_t v) {
   ea_t e = decode_ea(c, mode, reg, size);
   uint32_t a = e.addr;
   if (have32) { wr(s, a, size, w32); return; }
-  if (fmt == 5) { wr(s, a, 4, (uint32_t)(v >> 32)); wr(s, a + 4, 4, (uint32_t)v); return; }
-  fpx_t x = from_d(v);                    /* extended */
-  wr(s, a, 4, (uint32_t)x.se << 16); wr(s, a + 4, 4, (uint32_t)(x.m >> 32)); wr(s, a + 8, 4, (uint32_t)x.m);
+  if (fmt == 5) { wr(s, a, 4, (uint32_t)(w64 >> 32)); wr(s, a + 4, 4, (uint32_t)w64); return; }
+  wr(s, a, 4, (uint32_t)v.se << 16); wr(s, a + 4, 4, (uint32_t)(v.m >> 32)); wr(s, a + 8, 4, (uint32_t)v.m);
 }
 
-/* FMOVECR constants (68881 ROM offsets): the nearest doubles */
-static uint64_t rom_constant(int off) {
-  switch (off) {
-    case 0x00: return 0x400921fb54442d18ull;   /* pi */
-    case 0x0b: return 0x3fd34413509f79ffull;   /* log10(2) */
-    case 0x0c: return 0x4005bf0a8b145769ull;   /* e */
-    case 0x0d: return 0x3ff71547652b82feull;   /* log2(e) */
-    case 0x0e: return 0x3fdbcb7b1526e50eull;   /* log10(e) */
-    case 0x0f: return 0;                       /* 0.0 */
-    case 0x30: return 0x3fe62e42fefa39efull;   /* ln(2) */
-    case 0x31: return 0x40026bb1bbb55516ull;   /* ln(10) */
-    case 0x32: return 0x3ff0000000000000ull;   /* 1e0 */
-    case 0x33: return 0x4024000000000000ull;
-    case 0x34: return 0x4059000000000000ull;
-    case 0x35: return 0x40c3880000000000ull;
-    case 0x36: return 0x4197d78400000000ull;
-    case 0x37: return 0x4341c37937e08000ull;   /* 1e16 */
-    case 0x38: return 0x4693b8b5b5056e17ull;
-    case 0x39: return 0x4d384f03e93ff9f5ull;
-    case 0x3a: return 0x5a827748f9301d32ull;
-    case 0x3b: return 0x75154fdd7f73bf3cull;   /* 1e256 */
-    case 0x3c: case 0x3d: case 0x3e: case 0x3f: return D_INF;   /* 1e512.. overflow a double */
+/* FMOVECR's constants (FPSP's get_op.S and smovecr.S): truncated, and what is
+ * added to round to nearest and up; then rounded again to the FPCR's
+ * precision, as there. Other offsets are zero */
+static fpx_t rom_constant(int off, int prec, int mode, uint32_t &fl) {
+  static const struct { int off; uint16_t se; uint64_t m; int rn, rp; bool inex; } tbl[] = {
+    {0x00, 0x4000, 0xc90fdaa22168c234ull, 1, 1, true},   /* pi */
+    {0x0b, 0x3ffd, 0x9a209a84fbcff798ull, 0, 1, true},   /* log10(2) */
+    {0x0c, 0x4000, 0xadf85458a2bb4a9aull, 0, 1, true},   /* e */
+    {0x0d, 0x3fff, 0xb8aa3b295c17f0bbull, 1, 1, true},   /* log2(e) */
+    {0x0e, 0x3ffd, 0xde5bd8a937287195ull, 0, 0, false},   /* log10(e), which Motorola calls exact */
+    {0x30, 0x3ffe, 0xb17217f7d1cf79abull, 1, 1, true},   /* ln(2) */
+    {0x31, 0x4000, 0x935d8dddaaa8ac16ull, 1, 1, true},   /* ln(10) */
+    {0x32, 0x3fff, 0x8000000000000000ull, 0, 0, false},   /* 1e0 */
+    {0x33, 0x4002, 0xa000000000000000ull, 0, 0, false},
+    {0x34, 0x4005, 0xc800000000000000ull, 0, 0, false},
+    {0x35, 0x400c, 0x9c40000000000000ull, 0, 0, false},
+    {0x36, 0x4019, 0xbebc200000000000ull, 0, 0, false},
+    {0x37, 0x4034, 0x8e1bc9bf04000000ull, 0, 0, false},   /* 1e16 */
+    {0x38, 0x4069, 0x9dc5ada82b70b59dull, 1, 1, true},
+    {0x39, 0x40d3, 0xc2781f49ffcfa6d5ull, 0, 1, true},
+    {0x3a, 0x41a8, 0x93ba47c980e98cdfull, 1, 1, true},
+    {0x3b, 0x4351, 0xaa7eebfb9df9de8dull, 1, 1, true},
+    {0x3c, 0x46a3, 0xe319a0aea60e91c6ull, 1, 1, true},
+    {0x3d, 0x4d48, 0xc976758681750c17ull, 0, 1, true},
+    {0x3e, 0x5a92, 0x9e8b3b5dc53d5de5ull, 0, 1, true},
+    {0x3f, 0x7525, 0xc46052028a20979aull, 1, 1, true},   /* 1e4096 */
+  };
+  for (auto &k : tbl) {
+    if (k.off != off) continue;
+    fpx_t r;
+    r.se = k.se;
+    r.m = k.m + (mode == fx80::RN ? k.rn : mode == fx80::RP ? k.rp : 0);
+    if (k.inex) fl |= FPSR_INEX2;
+    return fx80::round(r, prec, fx80::P_X, mode, fl);
   }
-  return 0;
-}
-
-/* ---------------------------------------------------------------------------
- * the operations SoftFloat has no function for, exactly in integers (the same
- * C as uisa's millicode/fpd_num.h: d_round_pack, d_sglmul, d_sgldiv)
- * ------------------------------------------------------------------------- */
-
-/* sig * 2^(e - 63) (sig's leading one at bit 63), with sticky bits below
- * sig, rounded to nbits significant bits (24 or 53) -- fewer on the
- * subnormal grid below 2^-1022 -- in mode (the 68881's: RN RZ RM RP).
- * flags: OVFL, UNFL (tiny before rounding, exact or not), INEX2 */
-static uint64_t d_round_pack(bool neg, int e, uint64_t sig, bool sticky, int nbits, int mode, uint32_t &fl) {
-  uint64_t sign = neg ? D_SIGN : 0;
-  int lsb = e - (nbits - 1);              /* the exponent of the kept LSB */
-  if (lsb < -1074) lsb = -1074;
-  int drop = lsb - (e - 63);              /* the bits of sig below it (>= 11) */
-  uint64_t q, rem = 0;
-  bool below = false;                     /* rem and the sticky bit are below half */
-  if (drop > 64) { q = 0; below = true; }
-  else if (drop == 64) { q = 0; rem = sig; }
-  else { q = sig >> drop; rem = sig & ((1ull << drop) - 1); }
-  uint64_t half = drop >= 64 ? (1ull << 63) : (1ull << (drop - 1));
-  bool inexact = (drop > 64 ? sig != 0 : rem != 0) || sticky;
-  bool up = false;
-  if (inexact) {
-    if (mode == 0) up = !below && (rem > half || (rem == half && (sticky || (q & 1))));
-    else if (mode == 2) up = neg;
-    else if (mode == 3) up = !neg;
-  }
-  q += up ? 1 : 0;
-  if (e < -1022) fl |= FPSR_UNFL;
-  if (inexact) fl |= FPSR_INEX2;
-  if (q == 0) return sign;
-  int p = 63 - __builtin_clzll(q);
-  int E = lsb + p;
-  if (E > 1023) {
-    fl |= FPSR_OVFL | FPSR_INEX2;
-    bool inf = mode == 0 || (mode == 2 && neg) || (mode == 3 && !neg);
-    if (inf) return sign | D_INF;
-    return sign | (0x7feull << 52) | ((((1ull << (nbits - 1)) - 1) << (53 - nbits)) & D_FRAC);
-  }
-  if (E < -1022) return sign | q;         /* subnormal (lsb == -1074) */
-  uint64_t frac = p > 52 ? (q >> (p - 52)) : (q << (52 - p));
-  return sign | ((uint64_t)(E + 1023) << 52) | (frac & D_FRAC);
-}
-
-/* a finite nonzero double's significand truncated to 24 bits (s24, leading
- * one at bit 23) and the exponent of that bit */
-static void d_trunc24(uint64_t d, uint64_t &s24, int &e) {
-  int x = d_exp(d);
-  uint64_t m = (d & D_FRAC) | (1ull << 52);
-  e = x - 1023;
-  if (x == 0) {
-    int lz = __builtin_clzll(d & D_FRAC);
-    m = (d & D_FRAC) << (lz - 11);
-    e = -1011 - lz;
-  }
-  s24 = m >> 29;
-}
-
-/* FSGLMUL / FSGLDIV (MC68881UM 4.5.5.2, 6.1.4): the operands' mantissas
- * truncated to single, the result's rounded to single, the exponent range a
- * double's here (extended on a 68881). Finite nonzero operands */
-static uint64_t d_sglmul(uint64_t a, uint64_t b, int mode, uint32_t &fl) {
-  uint64_t sa, sb;
-  int ea, eb;
-  d_trunc24(a, sa, ea);
-  d_trunc24(b, sb, eb);
-  uint64_t p = sa * sb;                   /* exact: 47 or 48 bits */
-  int lz = __builtin_clzll(p);
-  return d_round_pack(((a ^ b) & D_SIGN) != 0, ea + eb - 46 + (63 - lz), p << lz, false, 24, mode, fl);
-}
-static uint64_t d_sgldiv(uint64_t a, uint64_t b, int mode, uint32_t &fl) {
-  uint64_t sa, sb;
-  int ea, eb;
-  d_trunc24(a, sa, ea);
-  d_trunc24(b, sb, eb);
-  uint64_t n = sa << 40;
-  uint64_t q = n / sb, rem = n % sb;      /* 40 or 41 bits and a remainder */
-  int lz = __builtin_clzll(q);
-  return d_round_pack(((a ^ b) & D_SIGN) != 0, ea - eb - 40 + (63 - lz), q << lz, rem != 0, 24, mode, fl);
-}
-
-/* ilogb of a finite nonzero double */
-static int d_ilogb(uint64_t d) {
-  int e = d_exp(d);
-  if (e) return e - 1023;
-  return (63 - __builtin_clzll(d & D_FRAC)) - 1074;
-}
-
-/* FSCALE's dst * 2^n, rounded once (musl's scalbn steps, MIT license, THIRD_PARTY.md: the intermediate
- * products are exact, or far enough below the final one) */
-static uint64_t sf_scalbn(state_t &s, uint64_t y, int n) {
-  float64_t v = F(y);
-  if (n > 1023) {
-    v = f64_mul(v, F(pow2(1023)));
-    n -= 1023;
-    if (n > 1023) { v = f64_mul(v, F(pow2(1023))); n -= 1023; if (n > 1023) n = 1023; }
-  } else if (n < -1022) {
-    v = f64_mul(v, F(pow2(-969)));
-    n += 969;
-    if (n < -1022) { v = f64_mul(v, F(pow2(-969))); n += 969; if (n < -1022) n = -1022; }
-  }
-  return tiny_d(s, f64_mul(v, F(pow2(n))));
+  return fpx_t();
 }
 
 /* ---------------------------------------------------------------------------
@@ -450,7 +242,7 @@ static bool op_unimp(int op) {
 static bool op_undef(int op) {
   if (op & 0x40) {
     op = (op == 0x41 || op == 0x45) ? 0x04 : (op & 0x3b);
-    if (op_unimp(op)) return true;        /* no FS* / FD* form of those */
+    if (op_unimp(op) || op == 0x03 || op >= 0x38) return true;   /* no FS* / FD* form of those */
   }
   return op == 0x05 || op == 0x07 || op == 0x0b || op == 0x13 || op == 0x17 || op == 0x1b ||
          (op >= 0x29 && op <= 0x2f) || op == 0x39 || op > 0x3a;
@@ -460,90 +252,74 @@ static bool dyadic(int op) {
   return (op >= 0x20 && op <= 0x28) || op == 0x38;
 }
 
-static void arith(ctx_t &c, uint16_t ext, uint64_t src) {
+static void arith(ctx_t &c, uint16_t ext, const fpx_t &src) {
   state_t &s = c.s;
   int op = ext & 0x7f, dreg = (ext >> 7) & 7;
-  uint64_t dst = to_d(s.fp[dreg], 0), r = 0;   /* (a register holds a double: exact) */
-  int prec = (s.fpcr >> 6) & 3;           /* 0 extended, 1 single, 2 double */
-  int rm = (s.fpcr >> 4) & 3;
+  const fpx_t dst = s.fp[dreg];
+  fpx_t r;
+  int prec = rprec(s), rm = rmode(s);
   if (op & 0x40) {                        /* FS* / FD* forms */
     prec = (op & 4) ? 2 : 1;
     op = (op == 0x41 || op == 0x45) ? 0x04 : (op & 0x3b);   /* FSSQRT / FDSQRT: FSQRT */
   }
   bool store = op != 0x38 && op != 0x3a;
   /* NaN operands (MC68881UM 4.5.4): no rounding precision, no other flag */
-  if (dyadic(op) ? (d_nan(dst) || d_nan(src)) : d_nan(src)) {
+  if (dyadic(op) ? (fx80::is_nan(dst) || fx80::is_nan(src)) : fx80::is_nan(src)) {
     r = dyadic(op) ? nan2(s, dst, src) : nan1(s, src);
-    if (store) s.fp[dreg] = from_d(r);
+    if (store) s.fp[dreg] = r;
     set_cc(s, r);
     if (op == 0x38) s.fpsr &= ~FPSR_I;
     return;
   }
-  uint32_t fl = 0;                        /* the exactly computed operations' flags */
+  uint32_t fl = 0, none = 0;
   switch (op) {
-    case 0x00: r = src; break;                                            /* FMOVE */
-    case 0x01: r = f64_roundToInt(F(src), (uint_fast8_t)rm, true).v; break;   /* FINT */
-    case 0x03: r = f64_roundToInt(F(src), softfloat_round_minMag, true).v; break;   /* FINTRZ */
-    case 0x04: r = dnan(f64_sqrt(F(src)).v); break;                     /* FSQRT */
-    case 0x18: r = src & ~D_SIGN; break;                                  /* FABS */
-    case 0x1a: r = src ^ D_SIGN; break;                                   /* FNEG */
-    case 0x1e:                                                            /* FGETEXP */
-      if (d_inf(src)) { s.fpsr |= FPSR_OPERR; r = D_DNAN; }
-      else if (d_zero(src)) r = src;
-      else r = i_to_d(d_ilogb(src));
+    case 0x00: r = fx80::round(src, prec, prec, rm, fl); break;            /* FMOVE */
+    case 0x01: case 0x03:                                                 /* FINT, FINTRZ */
+      r = fx80::rint(src, op == 0x03 ? (int)fx80::RZ : rm, fl);   /* (extended, whatever the FPCR says: FPSP) */
       break;
-    case 0x1f:                                                            /* FGETMAN */
-      if (d_inf(src)) { s.fpsr |= FPSR_OPERR; r = D_DNAN; }
-      else if (d_zero(src)) r = src;
+    case 0x04: r = fx80::sqrt(src, prec, rm, fl); break;                   /* FSQRT */
+    case 0x18: r = src; r.se &= 0x7fff; r = fx80::round(r, prec, prec, rm, fl); break;   /* FABS */
+    case 0x1a: r = fx80::round(fx80::negate(src), prec, prec, rm, fl); break;            /* FNEG */
+    case 0x1e: case 0x1f:                                                 /* FGETEXP, FGETMAN */
+      if (fx80::is_inf(src)) { fl |= FPSR_OPERR; r = fx80::DNAN; }
+      else if (fx80::is_zero(src)) r = fx80::zero(fx80::neg(src));
       else {
-        uint64_t f = src & D_FRAC;
-        if (d_exp(src) == 0) f = (f << (__builtin_clzll(f) - 11)) & D_FRAC;
-        r = (src & D_SIGN) | 0x3ff0000000000000ull | f;
-      }
+        int e;
+        uint64_t m;
+        fx80::unpack(src, e, m);
+        r = op == 0x1e ? fx80::from_i32(e - 16383) : fx80::mk(fx80::neg(src), 16383, m);
+      }                                   /* (extended too) */
       break;
-    case 0x20: r = dnan(tiny_d(s, f64_div(F(dst), F(src)))); break;     /* FDIV */
-    case 0x22: r = dnan(tiny_d(s, f64_add(F(dst), F(src)))); break;     /* FADD */
-    case 0x23: r = dnan(tiny_d(s, f64_mul(F(dst), F(src)))); break;     /* FMUL */
-    case 0x28: r = dnan(tiny_d(s, f64_sub(F(dst), F(src)))); break;     /* FSUB */
-    case 0x24: case 0x27: {                                               /* FSGLDIV, FSGLMUL */
-      uint64_t sg = (dst ^ src) & D_SIGN;
-      bool div = op == 0x24;
-      bool zd = d_zero(dst), zs = d_zero(src), id = d_inf(dst), is = d_inf(src);
-      if (div ? ((zd && zs) || (id && is)) : ((zd && is) || (id && zs))) { s.fpsr |= FPSR_OPERR; r = D_DNAN; }
-      else if (div && zs) { s.fpsr |= FPSR_DZ; r = sg | D_INF; }
-      else if (id || (!div && is)) r = sg | D_INF;
-      else if (zd || zs || is) r = sg;
-      else r = div ? d_sgldiv(dst, src, rm, fl) : d_sglmul(dst, src, rm, fl);
-      break;
-    }
+    case 0x20: r = fx80::div(dst, src, prec, rm, fl); break;               /* FDIV */
+    case 0x22: r = fx80::add(dst, src, prec, rm, fl); break;               /* FADD */
+    case 0x23: r = fx80::mul(dst, src, prec, rm, fl); break;               /* FMUL */
+    case 0x28: r = fx80::sub(dst, src, prec, rm, fl); break;               /* FSUB */
+    case 0x24: r = fx80::sgldiv(dst, src, rm, fl); break;                  /* FSGLDIV */
+    case 0x27: r = fx80::sglmul(dst, src, rm, fl); break;                  /* FSGLMUL */
     case 0x26:                                                            /* FSCALE */
-      if (d_inf(src)) { s.fpsr |= FPSR_OPERR; r = D_DNAN; }
-      else if (d_inf(dst) || d_zero(dst)) r = dst;
+      if (fx80::is_inf(src)) { fl |= FPSR_OPERR; r = fx80::DNAN; }
+      else if (fx80::is_inf(dst) || fx80::is_zero(dst)) r = dst;
       else {
         /* the source chopped to an integer, no flag; |src| >= 2^14 always
          * over- or underflows */
-        int n = 0, x = d_exp(src);
-        if (x >= 1023 + 14) n = 1 << 14;
-        else if (x >= 1023) n = (int)((((src & D_FRAC) | (1ull << 52))) >> (52 - (x - 1023)));
-        if (src & D_SIGN) n = -n;
-        r = sf_scalbn(s, dst, n);
+        fpx_t t = fx80::rint(src, fx80::RZ, none);
+        int e = fx80::expo(t) - 16383, n = 0;
+        if (e >= 14) n = 1 << 16;
+        else if (t.m) n = (int)(t.m >> (63 - e));
+        r = fx80::scale(dst, fx80::neg(src) ? -n : n, prec, rm, fl);
       }
       break;
     case 0x38:                                                            /* FCMP: dst - src */
-      if (d_inf(dst) && d_inf(src) && !((dst ^ src) & D_SIGN)) r = dst & D_SIGN;
-      else {
-        uint_fast8_t f = softfloat_exceptionFlags;
-        r = f64_sub(F(dst), F(src)).v;    /* its sign and zero only: no flags */
-        softfloat_exceptionFlags = f;
-      }
+      /* the sign and zero of dst - src only: no flags; equal ones
+       * give a plain zero, but infinities and zeros keep the sign */
+      if (fx80::is_inf(dst) && fx80::is_inf(src) && fx80::neg(dst) == fx80::neg(src)) r = fx80::zero(fx80::neg(dst));
+      else r = fx80::sub(dst, src, fx80::P_X, rm, none);
+      if (fx80::is_zero(r)) r = fx80::zero(fx80::neg(dst) && (dst.m == 0 || fx80::special(dst)));
       break;
     case 0x3a: r = src; break;                                            /* FTST */
   }
   s.fpsr |= fl;
-  if (store) {
-    r = round_prec(s, r, prec);
-    s.fp[dreg] = from_d(r);
-  }
+  if (store) s.fp[dreg] = r;
   set_cc(s, r);
   if (op == 0x38) s.fpsr &= ~FPSR_I;
 }
@@ -567,7 +343,7 @@ static void fmovem_ctl(ctx_t &c, uint16_t ext) {
   int list = (ext >> 10) & 7;
   bool to_mem = ext & 0x2000;
   int n = __builtin_popcount(list);
-  if (n == 0) raise(c, VEC_LINE_F);
+  if (n == 0 || (mode == 7 && reg > 4)) raise(c, VEC_LINE_F);
   if (mode == 0 || mode == 1) {
     if (n != 1 || (mode == 1 && list != 1)) raise(c, VEC_LINE_F);
     uint32_t &r = mode == 0 ? s.d[reg] : s.a[reg];
@@ -599,7 +375,7 @@ static void fmovem_data(ctx_t &c, uint16_t ext) {
   bool to_mem = ext & 0x2000;
   int lmode = (ext >> 11) & 3;            /* 0 static predec, 1 dynamic predec, 2 static, 3 dynamic */
   uint8_t list = (lmode & 1) ? (uint8_t)s.d[(ext >> 4) & 7] : (uint8_t)ext;
-  if (mode == 0 || mode == 1 || (mode == 7 && reg == 4)) raise(c, VEC_LINE_F);
+  if (mode == 0 || mode == 1 || (mode == 7 && reg >= 4)) raise(c, VEC_LINE_F);
   int n = __builtin_popcount(list);
   uint32_t a;
   if (mode == 4) {
@@ -622,14 +398,9 @@ static void fmovem_data(ctx_t &c, uint16_t ext) {
       wr(s, a + 4, 4, (uint32_t)(s.fp[r].m >> 32));
       wr(s, a + 8, 4, (uint32_t)s.fp[r].m);
     } else {
-      /* extended precision is double here (see the top of the file): the
-       * loaded value is rounded to a double with the FPCR's rounding mode, so
-       * no FP register ever holds more than a double. The FPSR is not touched
-       * (FMOVEM sets no exception bits). */
-      fpx_t x;
-      x.se = (uint16_t)(rd(s, a, 4) >> 16);
-      x.m = ((uint64_t)rd(s, a + 4, 4) << 32) | rd(s, a + 8, 4);
-      s.fp[r] = from_d(to_d(x, (s.fpcr >> 4) & 3));   /* a NaN keeps its payload, signalling or not */
+      /* the bits as they are; the FPSR is not touched */
+      s.fp[r].se = (uint16_t)(rd(s, a, 4) >> 16);
+      s.fp[r].m = ((uint64_t)rd(s, a + 4, 4) << 32) | rd(s, a + 8, 4);
     }
     a += 12;
   }
@@ -652,11 +423,12 @@ static void set_ext(uint32_t w[3], const fpx_t &x) {
   w[2] = (uint32_t)x.m;
 }
 
-/* an operand's tag in bits 31:29: 0 normal, 1 zero, 2 infinity, 3 NaN (no
- * double is an extended denormal) */
+/* an operand's tag in bits 31:29: 0 normal, 1 zero, 2 infinity, 3 NaN, 4
+ * denormalized or unnormalized */
 static uint32_t ftag(const uint32_t x[3]) {
   if ((x[0] & 0x7fff0000) == 0x7fff0000) return ((x[1] << 1) | x[2]) ? 3u << 29 : 2u << 29;
-  return (x[1] | x[2]) ? 0 : 1u << 29;
+  if (!(x[1] | x[2])) return 1u << 29;
+  return (x[1] >> 31) ? 0 : 4u << 29;
 }
 
 uint32_t fsave_size(const state_t &s) {
@@ -696,8 +468,6 @@ void exec_fsave(ctx_t &c, uint32_t ea) {
   s.fp_pend = 0;
 }
 
-static void arith(ctx_t &c, uint16_t ext, uint64_t src);
-
 /* the frame's size, or 0 for one that is not a 68040's (a format error) */
 uint32_t frestore_size(uint32_t v) {
   uint32_t n = (v >> 16) & 0xff;
@@ -716,7 +486,7 @@ void exec_frestore(ctx_t &c, uint32_t ea) {
   if ((v >> 24) == 0) {                   /* null frame: reset the FPU */
     s.fpu_null = true;
     s.fpcr = s.fpsr = s.fpiar = 0;
-    for (auto &f : s.fp) f = from_d(D_DNAN);   /* the default NaN, as a double holds it */
+    for (auto &f : s.fp) f = fx80::DNAN;
     return;
   }
   s.fpu_null = false;
@@ -738,38 +508,9 @@ void exec_frestore(ctx_t &c, uint32_t ea) {
     x.m = ((uint64_t)rd(s, ea + 92, 4) << 32) | rd(s, ea + 96, 4);
     if ((cmd & 0x7f) == 5) cmd ^= 1;      /* FSQRT, see unsupp() */
     begin_op(s);
-    arith(c, cmd, to_d(x, 0));
+    arith(c, cmd, x);
     end_op(s);
   }
-}
-
-/* FSIN, FCOS, FTAN and FSINCOS of |x| >= 32: Motorola's package reduces from
- * 15 pi up itself, rounding to an integer by adding 2^63, which needs a 64-bit
- * significand where the registers here hold doubles.  So reduce the operand in
- * the frame, modulo 2 pi into [-pi, pi], with the 66-bit pi of the package
- * ($C90FDAA2 and $85A308D3, 34 bits lower).  From about 2^66 up nothing is
- * left of the operand (as on a 68881); 2^127 and more only stay in range. */
-static bool op_trig(int op) { return op == 0x0e || op == 0x0f || op == 0x1d || (op & 0x78) == 0x30; }
-static void trig_reduce(uint32_t x[3]) {
-  int e = (int)((x[0] >> 16) & 0x7fff) - 16383;
-  if (e < 5 || e == 16384) return;
-  if (e > 127) e = 127;
-  /* in units of 2^-63: |x| = m 2^e, 2 pi = p */
-  const unsigned __int128 p = ((unsigned __int128)0xc90fdaa2u << 34) + 0x85a308d3u;
-  unsigned __int128 r = ((uint64_t)x[1] << 32) | x[2];
-  for (int i = 0; i < e; i++) {
-    r <<= 1;
-    if (r >= p) r -= p;
-  }
-  uint32_t sign = x[0] & 0x80000000;
-  if (r > p - r) { r = p - r; sign ^= 0x80000000; }
-  int k = 0;
-  while (r >> 64) { r >>= 1; k++; }       /* at most one bit, below any register's */
-  uint64_t m = (uint64_t)r;
-  while (!(m >> 63)) { m <<= 1; k--; }
-  x[0] = sign | (uint32_t)(16383 + k) << 16;
-  x[1] = (uint32_t)(m >> 32);
-  x[2] = (uint32_t)m;
 }
 
 /* an unimplemented operation: vector 11, format 2, past the instruction */
@@ -828,12 +569,12 @@ void exec_fpu(ctx_t &c) {
       if (cls == 6 || cls == 7) { fmovem_data(c, ext); return; }
       if (cls == 3) {                     /* FMOVE FPn,<ea> */
         s.fpiar = c.ipc;
-        uint64_t v = to_d(s.fp[(ext >> 7) & 7], 0);
+        const fpx_t v = s.fp[(ext >> 7) & 7];
         int fmt = (ext >> 10) & 7;
         if (fmt == 3 || fmt == 7) {       /* packed, static or dynamic k */
           if (mode < 2 || (mode == 7 && reg >= 2)) raise(c, VEC_LINE_F);
           uint32_t ea = decode_ea(c, mode, reg, 12).addr;
-          set_ext(s.fp_opnd, from_d(v));
+          set_ext(s.fp_opnd, v);
           unsupp(c, ext, ea);
         }
         store_dst(c, fmt, mode, reg, v);
@@ -843,8 +584,10 @@ void exec_fpu(ctx_t &c) {
       s.fpiar = c.ipc;
       if (cls == 2 && ((ext >> 10) & 7) == 7) {   /* FMOVECR */
         begin_op(s);
-        uint64_t r = round_prec(s, rom_constant(ext & 0x7f), (s.fpcr >> 6) & 3);
-        s.fp[(ext >> 7) & 7] = from_d(r);
+        uint32_t fl = 0;
+        fpx_t r = rom_constant(ext & 0x7f, rprec(s), rmode(s), fl);
+        s.fp[(ext >> 7) & 7] = r;
+        s.fpsr |= fl;
         set_cc(s, r);
         end_op(s);
         return;
@@ -853,12 +596,9 @@ void exec_fpu(ctx_t &c) {
       if (op_undef(opm)) raise(c, VEC_LINE_F);
       bool packed = cls == 2 && ((ext >> 10) & 7) == 3;
       uint32_t ea = 0;
-      uint64_t src = cls == 0 ? to_d(s.fp[(ext >> 10) & 7], 0) : load_src(c, (ext >> 10) & 7, mode, reg, ea, s.fp_opnd);
+      const fpx_t src = cls == 0 ? s.fp[(ext >> 10) & 7] : load_src(c, (ext >> 10) & 7, mode, reg, ea, s.fp_opnd);
       if (op_unimp(opm)) {
-        if (!packed) {
-          set_ext(s.fp_opnd, from_d(src));
-          if (op_trig(opm)) trig_reduce(s.fp_opnd);
-        }
+        if (!packed) set_ext(s.fp_opnd, src);
         unimp(c, ext, packed, ea);
       }
       if (packed) unsupp(c, ext, ea);
