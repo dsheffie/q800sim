@@ -445,7 +445,7 @@ static int clone_disk(const char *src, const char *dst) {
 #endif
 }
 
-static const uint32_t CKPT_MAGIC = 0x51383037;   /* "Q807": the new ADB, SONIC and ASC models */
+static const uint32_t CKPT_MAGIC = 0x51383038;   /* "Q808": the new clock chip model */
 
 template <class A> static void ckpt_machine(A &x, q800_t &m) {
   m.cpu->ckpt(x);

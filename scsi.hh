@@ -6,8 +6,8 @@
 #include <vector>
 
 /* A SCSI-2 target on the ESP's bus (from ss10sim): a direct-access disk or a CD-ROM
- * backed by a raw image file.  The command set and the data it returns follow
- * qemu 8.2's scsi-hd / scsi-cd (hw/scsi/scsi-disk.c), but the device claims
+ * backed by a raw image file.  The code is our own; its
+ * behavior is cross-referenced with qemu 8.2's scsi-hd / scsi-cd, but it claims
  * SCSI-2, as the SS-20's era of OBP, Solaris 2 and NeXTSTEP expects: no REPORT
  * LUNS / VPD / READ CAPACITY(16) traffic, and LUNs past 0 report "not present".
  * Every command completes synchronously (qemu's emulated commands already do;

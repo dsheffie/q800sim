@@ -22,14 +22,16 @@ TLB that behaves like the 68040's ATC.
   Linux and the Mac ROM bring. The rest is in "hardware", in extended
   precision (`fx80.hh`), rounded as the FPCR or the instruction says.
 - Machine: RAM, ROM, the mirrored I/O window, the glue's interrupt levels,
-  VIA1 (timers, 60 Hz/1 Hz ticks, RTC/PRAM, ADB with no devices), VIA2, the
+  VIA1 (timers, 60 Hz/1 Hz ticks, RTC/PRAM, ADB), VIA2, the
   SCC (console on channel A), the 53C96 ESP SCSI controller with pseudo-DMA
   and SCSI-2 disk / CD-ROM targets (from ss10sim), the built-in video's VRAM,
   direct Linux boot with qemu's bootinfo records.
 - SONIC Ethernet (DP83932) with a libslirp user-mode NAT backend (`--net`).
 - Checkpoints (`--checkpoint-at`, `--restore`), console scripts.
 - The uisa engine as a second execution mode (below).
-- Not yet: the video's declaration ROM and a display window, ASC, SWIM.
+- The Apple Sound Chip (`--asc`; no audio output) and an ADB keyboard and mouse
+  with scripted input (`--adb`, `--adb-script`).
+- Not yet: a display window, SWIM.
 
 ## Execution engines
 
