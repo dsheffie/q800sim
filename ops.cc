@@ -1145,6 +1145,19 @@ static void bitfield(ctx_t &c) {
     s.d[reg] = o ? (rot >> o) | (rot << (32 - o)) : rot;
     return;
   }
+  /* The field can cross into a page that is not writable, and the fault
+   * restarts the instruction: BFCHG would flip the bytes already stored back.
+   * So take that fault before any byte changes, by storing one back as it is.
+   * BFCLR, BFSET and BFINS come to the same bytes again; as in the uisa flows
+   * they check only where a routine runs them (a register offset or width, or
+   * a field of 5 bytes). */
+  if (kind == 2 || (ext & 0x820) || nbytes == 5) {
+    for (int i = 0; i < nbytes; i++) {
+      uint32_t pa;
+      if ((i == 0 || ((addr + i) & 0xfff) == 0) && !mmu_translate(s, addr + i, true, dfc(s), pa, true, nullptr))
+        wr(s, addr + i, 1, (uint32_t)(cont >> (8 * (nbytes - 1 - i))) & 0xff);
+    }
+  }
   cont = (cont & ~(fmask << sh)) | ((uint64_t)nf << sh);
   for (int i = 0; i < nbytes; i++) wr(s, addr + i, 1, (uint32_t)(cont >> (8 * (nbytes - 1 - i))) & 0xff);
 }
